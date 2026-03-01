@@ -856,4 +856,4 @@ Once you use Terraform, **all changes go through Terraform.** No Console edits. 
 ---
 
 **Previous:** [17-cloud-gcp.md](./17-cloud-gcp.md) - Cloud & GCP Fundamentals
-**Next:** [19-exercises.md](./19-exercises.md) - Production Exercises
+**Next:** [19-vite-react-spa.md](./19-vite-react-spa.md) - Vite + React SPA

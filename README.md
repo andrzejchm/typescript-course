@@ -39,7 +39,7 @@ Use this loop for each lesson:
 3. **Test** success and failure paths with realistic inputs.
 4. **Operate** it: add logs/metrics, think through retries, and deployment behavior.
 
-## Study Order (~9h20m+)
+## Study Order (~9h50m+)
 
 | #  | Lesson                  | Time   | What You'll Learn                        |
 |----|-------------------------|--------|------------------------------------------|
@@ -62,4 +62,5 @@ Use this loop for each lesson:
 | 16 | [NestJS](lessons/16-nestjs.md) | 35 min | Structured framework with DI, modules, decorators — Flutter patterns on the backend |
 | 17 | [Cloud & GCP](lessons/17-cloud-gcp.md) | 30 min | GCP services, Compute Engine, Cloud SQL, Storage, IAM, cost planning |
 | 18 | [Infrastructure as Code](lessons/18-infrastructure-as-code.md) | 30 min | Terraform, HCL, state, modules, Pulumi comparison, CI/CD for infra |
-| 19 | [Exercises](lessons/19-exercises.md) | 60+ min | End-to-end drills to combine typing, reliability, and operations thinking |
+| 19 | [Vite + React SPA](lessons/19-vite-react-spa.md) | 30 min | Vite dev server, SPA routing, deployment, monorepo integration |
+| 20 | [Exercises](lessons/20-exercises.md) | 60+ min | End-to-end drills to combine typing, reliability, and operations thinking |
