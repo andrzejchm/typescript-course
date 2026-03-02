@@ -1,169 +1,160 @@
-# 19 — Vite + React SPA
+# 19 - Vite + React SPA for OOH Manager
 
-You're building an internal tool. You don't need SSR, ISR, or server components. Vite gives you a fast dev server, optimized builds, and zero framework opinions about how you fetch data or manage state. Think of it as the frontend equivalent of choosing Express over NestJS — less magic, more control.
+OOH Manager frontend is a Vite + React Single-Page Application (SPA), hosted on Cloudflare Pages.
+
+This lesson explains not only how to use the tools, but why this architecture fits an internal business platform and how it connects to NestJS, shared contracts, and auth.
 
 ---
 
-## 1) What Vite Is
+## 1) Why This Frontend Stack Was Chosen
 
-Mental model for Flutter devs:
-- Flutter's `flutter run` = Vite's dev server (hot reload, fast feedback)
-- Flutter's `flutter build` = Vite's `vite build` (optimized production output)
-- `pubspec.yaml` = `vite.config.ts` (plugins, build settings)
+For OOH Manager, requirements are:
 
-What Vite actually does:
-- **Dev server**: serves your source files using native ES modules. No bundling during dev — that's why it's fast. Changes reflect in <50ms (HMR).
-- **Build**: uses Rollup under the hood to produce optimized, minified, code-split bundles for production.
-- **Plugin system**: extends functionality (React, SVG imports, PWA, etc.)
+- internal app (SEO is not a major requirement)
+- API-first backend (NestJS owns business logic)
+- fast local developer feedback
+- simple and cheap static hosting
 
-Why NOT Next.js for an internal app:
-| Concern | Next.js | Vite + React |
-|---------|---------|-------------|
-| SSR/SSG | Built-in (you don't need it) | Not included (you don't need it) |
-| Routing | File-based (opinionated) | You choose (react-router, TanStack Router) |
-| Data fetching | Server Components, server actions | React Query (you're using this anyway) |
-| Build complexity | Node server required at runtime | Static files — serve from anywhere |
-| Bundle size | Larger (framework runtime) | Smaller (just React + your code) |
-| Deployment | Needs Node.js process | Static files → Nginx, CDN, Cloud Storage |
-| Learning curve | High (RSC, hydration, caching) | Low (it's just React) |
+That makes Vite + React SPA a strong fit:
 
-For an internal tool with 10-50 users and a NestJS API: Vite wins on simplicity.
+- Vite dev server is very fast
+- build output is static files (`dist/`)
+- no Node runtime required to serve frontend
+- clean integration with typed API client and TanStack Query
 
-## 2) Project Setup
+---
+
+## 2) Acronym Mini-Glossary
+
+| Acronym | Meaning | Why it matters |
+|---|---|---|
+| **SPA** | Single-Page Application | Browser handles route changes without full page reload |
+| **CSR** | Client-Side Rendering | React renders in browser (not server) |
+| **SSR** | Server-Side Rendering | Not required for this internal app |
+| **HMR** | Hot Module Replacement | Vite updates changed modules instantly in dev |
+| **CDN** | Content Delivery Network | Cloudflare Pages serves static files globally |
+| **DX** | Developer Experience | Speed and clarity of daily work |
+
+---
+
+## 3) Monorepo Context
+
+Frontend is one app in a Turborepo workspace:
+
+```text
+apps/
+  web/      # Vite + React SPA
+  api/      # NestJS API
+  worker/   # NestJS worker
+packages/
+  contracts/ # shared Zod schemas + typed API client
+  ui/        # shared design system components
+  db/        # backend-only DB layer
+```
+
+Frontend should import contracts, not backend internals.
+
+---
+
+## 4) Setup and Base Structure
 
 ```bash
-# Create new Vite + React + TypeScript project
 pnpm create vite@latest apps/web -- --template react-ts
-
-# Or in your existing monorepo
-cd apps/web
-pnpm add -D vite @vitejs/plugin-react
 ```
 
-Project structure (what you get):
-```
+Typical structure:
+
+```text
 apps/web/
-├── index.html          # Entry point (not in /public — Vite serves it directly)
-├── src/
-│   ├── main.tsx        # React root mount (like main.dart → runApp())
-│   ├── App.tsx         # Root component (like MaterialApp)
-│   ├── assets/         # Static assets (images, fonts)
-│   └── vite-env.d.ts   # Type declarations for Vite-specific imports
-├── public/             # Files served as-is (favicon, robots.txt)
-├── vite.config.ts      # Build & dev config
-├── tsconfig.json
-├── tsconfig.app.json
-└── package.json
+  index.html
+  src/
+    main.tsx
+    router.tsx
+    routes/
+    components/
+    features/
+    lib/
+    vite-env.d.ts
+  public/
+  vite.config.ts
+  package.json
 ```
 
 Flutter mapping:
-| Vite/React | Flutter |
-|-----------|---------|
-| `index.html` | Native host (AndroidManifest, Info.plist) |
-| `src/main.tsx` | `lib/main.dart` |
-| `App.tsx` | `MaterialApp` |
-| `vite.config.ts` | `pubspec.yaml` + build config |
-| `public/` | `assets/` in pubspec |
 
-## 3) Vite Config
+| Vite/React | Flutter |
+|---|---|
+| `src/main.tsx` | `lib/main.dart` |
+| `router.tsx` | `GoRouter` setup |
+| route components | pages/screens |
+| hooks/query client | repositories + state layer wiring |
+
+---
+
+## 5) `vite.config.ts` You Actually Need
 
 ```typescript
-// vite.config.ts
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
-import path from "path";
+import path from "node:path";
 
 export default defineConfig({
   plugins: [react()],
-  
-  // Path aliases (like import aliases in tsconfig)
   resolve: {
     alias: {
       "@": path.resolve(__dirname, "./src"),
     },
   },
-  
-  // Dev server config
   server: {
     port: 3000,
-    
-    // Proxy API requests to your NestJS backend
-    // This avoids CORS issues during development
     proxy: {
       "/api": {
         target: "http://localhost:4000",
         changeOrigin: true,
       },
-      "/auth": {
-        target: "http://localhost:4000",
-        changeOrigin: true,
-      },
     },
   },
-  
-  // Build config
   build: {
     outDir: "dist",
-    sourcemap: true,  // Enable for Sentry error tracking
-    
-    // Split vendor chunks for better caching
-    rollupOptions: {
-      output: {
-        manualChunks: {
-          vendor: ["react", "react-dom"],
-          router: ["react-router-dom"],
-          query: ["@tanstack/react-query"],
-          ui: ["@radix-ui/react-dialog", "@radix-ui/react-popover"],
-          maps: ["maplibre-gl", "react-map-gl"],
-        },
-      },
-    },
+    sourcemap: true,
   },
 });
 ```
 
-Key config options explained:
-- **`server.proxy`**: forwards `/api/*` requests to your NestJS backend during dev. In production, Nginx or your reverse proxy does this.
-- **`resolve.alias`**: lets you write `import { Button } from "@/components/ui/button"` instead of `../../../components/ui/button`. Same concept as barrel files in Dart.
-- **`build.rollupOptions.manualChunks`**: splits the bundle so vendor libraries are cached separately from your app code. When you deploy a fix, users only re-download your code, not React itself.
+Important notes:
 
-## 4) Environment Variables
+- `server.proxy` is dev-only
+- path alias improves readability in large codebases
+- keep sourcemaps in prod when using error tracking
 
-Vite only exposes env vars prefixed with `VITE_` to the browser (security — prevents leaking server secrets).
+---
+
+## 6) Environment Variables (`VITE_` Prefix Rule)
+
+Only variables prefixed with `VITE_` are exposed to browser code.
 
 ```bash
-# .env (all environments)
+# .env
 VITE_API_URL=/api
 VITE_APP_NAME=OOH Manager
 
-# .env.development (dev overrides)
-VITE_API_URL=http://localhost:4000/api
-
 # .env.production
-VITE_API_URL=https://api.oohmanager.com
-
-# .env.local (gitignored, machine-specific overrides)
-VITE_MAPLIBRE_KEY=your-key-here
+VITE_API_URL=https://api.example.com
 ```
 
 ```typescript
-export {};
-
-// Access in code (fully typed)
 const apiUrl = import.meta.env.VITE_API_URL;
-const appName = import.meta.env.VITE_APP_NAME;
-const isDev = import.meta.env.DEV;   // true in dev server
-const isProd = import.meta.env.PROD;  // true in production build
+const isDev = import.meta.env.DEV;
 ```
 
+Typed env declarations:
+
 ```typescript
-// Type declarations (src/vite-env.d.ts)
 /// <reference types="vite/client" />
 
 interface ImportMetaEnv {
   readonly VITE_API_URL: string;
   readonly VITE_APP_NAME: string;
-  readonly VITE_MAPLIBRE_KEY: string;
 }
 
 interface ImportMeta {
@@ -171,105 +162,146 @@ interface ImportMeta {
 }
 ```
 
-Flutter analogy: `import.meta.env` is like `--dart-define` or `String.fromEnvironment()` — compile-time values baked into the bundle.
+Pitfall: env values are baked at build time. Changing them requires rebuild.
 
-**Pitfall**: env vars are baked into the JS bundle at build time. If you change `VITE_API_URL`, you must rebuild. For values that need to change without rebuilding, use a runtime config endpoint (`/config.json` served by your API or Nginx).
+---
 
-## 5) Client-Side Routing
+## 7) Routing with TanStack Router (Type-Safe)
 
-Without Next.js file-based routing, you choose your own router. **React Router** is the standard:
+OOH Manager uses `@tanstack/react-router`.
 
 ```bash
-pnpm add react-router-dom
+pnpm add @tanstack/react-router
+```
+
+Why this router for this stack:
+
+- typed params/search params
+- strong integration with TanStack Query
+- route trees scale well for dashboard apps
+
+Minimal setup:
+
+```typescript
+import { createRouter, createRootRoute, createRoute } from "@tanstack/react-router";
+
+const rootRoute = createRootRoute();
+
+const inventoryRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/inventory",
+  component: InventoryPage,
+});
+
+const routeTree = rootRoute.addChildren([inventoryRoute]);
+
+export const router = createRouter({ routeTree });
 ```
 
 ```tsx
-// src/main.tsx
-import { StrictMode } from "react";
-import { createRoot } from "react-dom/client";
-import { BrowserRouter } from "react-router-dom";
-import { QueryClientProvider } from "@tanstack/react-query";
-import { queryClient } from "@/lib/query-client";
-import { App } from "@/App";
-import "@/index.css";
-
-createRoot(document.getElementById("root")!).render(
-  <StrictMode>
-    <QueryClientProvider client={queryClient}>
-      <BrowserRouter>
-        <App />
-      </BrowserRouter>
-    </QueryClientProvider>
-  </StrictMode>
-);
-```
-
-```tsx
-// src/App.tsx
-import { Routes, Route, Navigate } from "react-router-dom";
-import { AuthGuard } from "@/components/auth-guard";
-import { DashboardLayout } from "@/layouts/dashboard-layout";
-import { LoginPage } from "@/pages/login";
-import { InventoryPage } from "@/pages/inventory";
-import { ReservationsPage } from "@/pages/reservations";
-import { MapPage } from "@/pages/map";
-import { OffersPage } from "@/pages/offers";
-import { OfferDetailPage } from "@/pages/offer-detail";
+import { RouterProvider } from "@tanstack/react-router";
+import { router } from "./router";
 
 export function App() {
-  return (
-    <Routes>
-      <Route path="/login" element={<LoginPage />} />
-      
-      {/* Protected routes */}
-      <Route element={<AuthGuard />}>
-        <Route element={<DashboardLayout />}>
-          <Route path="/" element={<Navigate to="/inventory" replace />} />
-          <Route path="/inventory" element={<InventoryPage />} />
-          <Route path="/reservations" element={<ReservationsPage />} />
-          <Route path="/map" element={<MapPage />} />
-          <Route path="/offers" element={<OffersPage />} />
-          <Route path="/offers/:id" element={<OfferDetailPage />} />
-        </Route>
-      </Route>
-      
-      <Route path="*" element={<Navigate to="/" replace />} />
-    </Routes>
-  );
+  return <RouterProvider router={router} />;
 }
 ```
 
-Flutter mapping:
-| React Router | GoRouter |
-|-------------|----------|
-| `<BrowserRouter>` | `GoRouter()` |
-| `<Routes>` | `routes: [...]` |
-| `<Route path="/inventory">` | `GoRoute(path: '/inventory')` |
-| `<Navigate to>` | `redirect:` |
-| `useNavigate()` | `context.go()` / `context.push()` |
-| `useParams()` | `GoRouterState.pathParameters` |
-| `<Outlet />` | `child` in ShellRoute |
-| `<AuthGuard>` (layout route) | `redirect:` guard in GoRouter |
+---
 
-**SPA catch-all**: since all routing is client-side, your production server must return `index.html` for all routes. Otherwise, refreshing `/inventory` gives a 404. See Section 8 (Deployment).
+## 8) Data Fetching: Typed API Client + TanStack Query
 
-## 6) Dev Workflow
+The frontend should not handcraft endpoint URLs in random places.
 
-```bash
-# Start dev server (HMR, proxy, fast refresh)
-pnpm dev
+Pattern used:
 
-# Type-check (Vite does NOT type-check — it only transforms)
-pnpm tsc --noEmit
+1. endpoint schemas in `packages/contracts`
+2. typed API client generated/wrapped there
+3. frontend calls typed client through TanStack Query hooks
 
-# Build for production
-pnpm build
+```typescript
+import { useQuery } from "@tanstack/react-query";
+import { apiClient } from "@ooh/contracts";
 
-# Preview production build locally
-pnpm preview
+export function useOffer(id: string) {
+  return useQuery({
+    queryKey: ["offers", id],
+    queryFn: () => apiClient.offers.getById({ id }),
+    staleTime: 30_000,
+  });
+}
 ```
 
-**Important**: Vite intentionally skips type-checking during dev for speed. Run `tsc` separately (in your editor, in CI, or as a parallel process). This is different from `flutter analyze` which runs automatically.
+Benefits:
+
+- compile-time breakage when contracts change
+- no duplicated request/response parsing logic
+- consistent caching and loading/error states
+
+---
+
+## 9) Auth Flow in the SPA (Better Auth + JWT)
+
+High-level flow:
+
+1. user signs in via Better Auth (Azure AD/Microsoft 365)
+2. client receives session/JWT context
+3. API calls include bearer token
+4. NestJS validates token in guard
+
+Frontend responsibilities:
+
+- keep auth state and refresh behavior transparent to pages
+- protect routes that require authentication
+- handle unauthorized responses consistently (redirect/login refresh)
+
+Do not implement business authorization in frontend only; backend guards are source of truth.
+
+---
+
+## 10) UI Stack and Forms
+
+OOH Manager UI stack:
+
+- `tailwindcss` v4 for styling
+- `shadcn/ui` + Radix primitives for accessible building blocks
+- `react-hook-form` + Zod resolver for forms
+- `@tanstack/react-table` for data-heavy grid screens
+
+Form pattern:
+
+```typescript
+const form = useForm<CreateOfferInput>({
+  resolver: zodResolver(createOfferSchema),
+  defaultValues: {
+    title: "",
+    budgetCents: 0,
+  },
+});
+```
+
+Schema reuse between form and API payload massively reduces bugs.
+
+---
+
+## 11) Map Features (MapLibre + PostGIS API)
+
+Frontend map rendering:
+
+- `maplibre-gl`
+- `react-map-gl`
+
+Backend computes spatial logic via PostGIS; frontend visualizes returned geometry/points.
+
+Remember to import CSS:
+
+```typescript
+import "maplibre-gl/dist/maplibre-gl.css";
+```
+
+---
+
+## 12) Dev Workflow Scripts
 
 ```json
 {
@@ -278,348 +310,82 @@ pnpm preview
     "build": "tsc -b && vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
-    "lint": "eslint src/",
-    "check": "tsc --noEmit && eslint src/"
+    "lint": "eslint src"
   }
 }
 ```
 
-HMR (Hot Module Replacement):
-- Change a component → only that component re-renders, state preserved
-- Change CSS → injected instantly, no page reload
-- Change `vite.config.ts` → full server restart (rare)
+Critical point: Vite does not typecheck during dev. Run `tsc` in CI and/or parallel locally.
 
-Flutter analogy: HMR is like hot reload but even faster. Hot restart equivalent = full page reload (Ctrl+R).
+---
 
-## 7) Integration with Your Stack
+## 13) Deployment on Cloudflare Pages
 
-Everything you planned works unchanged with Vite:
-
-### shadcn/ui + Tailwind
-```bash
-# Initialize Tailwind
-pnpm add -D tailwindcss @tailwindcss/vite
-
-# Initialize shadcn (it detects Vite automatically)
-pnpx shadcn@latest init
-```
-
-```typescript
-// vite.config.ts — add Tailwind plugin
-import tailwindcss from "@tailwindcss/vite";
-
-export default defineConfig({
-  plugins: [react(), tailwindcss()],
-  // ...
-});
-```
-
-### React Query (data fetching)
-Works identically. No changes needed — React Query doesn't care if you use Vite or Next.js.
-
-### React Hook Form + Zod
-Works identically. Forms are pure client-side.
-
-### MapLibre
-```typescript
-// vite.config.ts — MapLibre GL needs this for the worker
-export default defineConfig({
-  // ...
-  optimizeDeps: {
-    include: ["maplibre-gl"],
-  },
-  worker: {
-    format: "es",
-  },
-});
-```
-
-### Shared packages (monorepo)
-Your `packages/contracts` (shared Zod schemas) work via pnpm workspaces:
-```typescript
-export {};
-
-// Import from shared package — same as with Next.js
-import { MediaSchema, ReservationSchema } from "@ooh/contracts";
-```
-
-## 8) Production Deployment
-
-Vite builds to static files. No Node.js runtime needed.
+Vite outputs static files:
 
 ```bash
 pnpm build
-# Output in dist/:
-#   dist/index.html
-#   dist/assets/index-a1b2c3.js    (your code)
-#   dist/assets/vendor-d4e5f6.js   (React etc.)
-#   dist/assets/index-g7h8i9.css   (styles)
+# dist/
 ```
 
-### Option A: Nginx on your VM (Phase 1)
-```nginx
-# /etc/nginx/sites-available/ooh-web
-server {
-    listen 80;
-    server_name oohmanager.com;
-    root /var/www/ooh-web/dist;
-    
-    # SPA catch-all: serve index.html for all routes
-    location / {
-        try_files $uri $uri/ /index.html;
-    }
-    
-    # Proxy API requests to NestJS
-    location /api/ {
-        proxy_pass http://localhost:4000;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-    }
-    
-    # Cache static assets aggressively (they have content hashes)
-    location /assets/ {
-        expires 1y;
-        add_header Cache-Control "public, immutable";
-    }
-    
-    # Gzip
-    gzip on;
-    gzip_types text/css application/javascript application/json;
-}
+Cloudflare Pages serves `dist/` globally.
+
+### SPA routing fallback
+
+Because routes are client-side, configure fallback to `index.html` for unknown paths.
+
+Common approach: `_redirects` file in `public/`:
+
+```text
+/*    /index.html   200
 ```
 
-### Option B: Docker (recommended for consistency)
-```dockerfile
-# Dockerfile
-FROM node:22-slim AS builder
-WORKDIR /app
-COPY package.json pnpm-lock.yaml ./
-RUN corepack enable && pnpm install --frozen-lockfile
-COPY . .
-RUN pnpm build
+This prevents 404 on browser refresh for nested routes.
 
-FROM nginx:alpine
-COPY --from=builder /app/dist /usr/share/nginx/html
-COPY nginx.conf /etc/nginx/conf.d/default.conf
-EXPOSE 80
-```
+---
 
-```yaml
-# docker-compose.yml (Phase 1 VM)
-services:
-  web:
-    build: ./apps/web
-    ports:
-      - "80:80"
-    depends_on:
-      - api
-  
-  api:
-    build: ./apps/api
-    ports:
-      - "4000:4000"
-    environment:
-      - DATABASE_URL=postgres://...
-      - REDIS_URL=redis://redis:6379
-    depends_on:
-      - postgres
-      - redis
-  
-  worker:
-    build: ./apps/worker
-    environment:
-      - DATABASE_URL=postgres://...
-      - REDIS_URL=redis://redis:6379
-    depends_on:
-      - postgres
-      - redis
-  
-  postgres:
-    image: postgis/postgis:16-3.4
-    volumes:
-      - pgdata:/var/lib/postgresql/data
-    environment:
-      - POSTGRES_DB=ooh_manager
-      - POSTGRES_PASSWORD=${DB_PASSWORD}
-  
-  redis:
-    image: redis:7-alpine
-    volumes:
-      - redisdata:/data
+## 14) Performance Basics That Matter
 
-volumes:
-  pgdata:
-  redisdata:
-```
+1. Route-level code splitting (`lazy` / route-based chunks)
+2. Keep query cache boundaries explicit (avoid over-fetching)
+3. Track bundle size growth over time
+4. Prefer server-side filtering/pagination for large tables
+5. Use hashed asset caching (Vite does this by default)
 
-### Option C: Cloud Storage + CDN (Phase 2+)
-```bash
-# Upload to GCS
-gsutil -m rsync -r -d dist/ gs://ooh-manager-web/
+---
 
-# Set up Cloud CDN in front of the bucket (via Terraform)
-# Users hit CDN edge → GCS bucket → your static files
-```
+## 15) Common Pitfalls
 
-The beauty of an SPA: your frontend is just files. Deploy by copying files. No Node.js process to manage, no memory leaks, no crashes, no restarts.
+1. **Manual fetch sprawl**: inconsistent URLs and parsing logic everywhere.
+2. **No SPA fallback config**: refresh on `/offers/123` returns 404.
+3. **Missing typecheck in CI**: build passes while TS errors accumulate.
+4. **Auth-only in UI**: hidden buttons are not security.
+5. **Large all-in-one bundles**: route split too late.
+6. **Proxy confusion**: Vite proxy works only in dev, not production.
 
-## 9) Monorepo Setup with Turborepo
+---
 
-In your Turborepo monorepo, the Vite app is just another workspace:
+## 16) Flutter/Dart Mental Mapping
 
-```
-ooh-manager/
-├── apps/
-│   ├── web/          # Vite + React SPA
-│   │   ├── vite.config.ts
-│   │   └── package.json
-│   ├── api/          # NestJS
-│   └── worker/       # NestJS + BullMQ
-├── packages/
-│   ├── contracts/    # Shared Zod schemas
-│   └── ui/           # Shared UI components (optional)
-├── turbo.json
-├── pnpm-workspace.yaml
-└── package.json
-```
+| React/Vite concept | Flutter equivalent |
+|---|---|
+| Vite HMR | hot reload |
+| TanStack Router route tree | GoRouter route tree |
+| TanStack Query | repository + cached async state layer |
+| React Hook Form + Zod | form state + validator model |
+| static CDN deploy | web build hosted as static assets |
 
-```yaml
-# pnpm-workspace.yaml
-packages:
-  - "apps/*"
-  - "packages/*"
-```
+The biggest mindset shift: browser app security and business invariants are always backend-enforced.
 
-```json
-{
-  "tasks": {
-    "build": {
-      "dependsOn": ["^build"],
-      "outputs": ["dist/**"]
-    },
-    "dev": {
-      "persistent": true,
-      "cache": false
-    },
-    "typecheck": {
-      "dependsOn": ["^build"]
-    }
-  }
-}
-```
+---
 
-```bash
-# Run all apps in dev mode simultaneously
-turbo dev
+## 17) Practice Tasks
 
-# Build everything (respects dependency order)
-turbo build
-
-# Type-check everything
-turbo typecheck
-```
-
-## 10) Performance Optimization
-
-### Bundle analysis
-```bash
-# See what's in your bundle
-pnpm add -D rollup-plugin-visualizer
-```
-
-```typescript
-// vite.config.ts
-import { visualizer } from "rollup-plugin-visualizer";
-
-export default defineConfig({
-  plugins: [
-    react(),
-    visualizer({ open: true }),  // Opens a treemap after build
-  ],
-});
-```
-
-### Lazy loading routes (code splitting)
-```tsx
-import { lazy, Suspense } from "react";
-
-// Each page loads only when navigated to
-const InventoryPage = lazy(() => import("@/pages/inventory"));
-const MapPage = lazy(() => import("@/pages/map"));
-const OffersPage = lazy(() => import("@/pages/offers"));
-
-// In your routes
-<Route
-  path="/map"
-  element={
-    <Suspense fallback={<PageSkeleton />}>
-      <MapPage />
-    </Suspense>
-  }
-/>
-```
-
-Flutter analogy: lazy loading is like deferred components / deferred imports in Dart. The code isn't loaded until you navigate there.
-
-### Image optimization
-```bash
-pnpm add -D vite-plugin-image-optimizer
-```
-
-### Preload critical chunks
-```html
-<!-- Vite auto-adds modulepreload for entry chunks in index.html -->
-<!-- For critical routes, you can add manual preloads -->
-<link rel="modulepreload" href="/assets/vendor-d4e5f6.js" />
-```
-
-## 11) Common Pitfalls
-
-1. **Forgetting `tsc` in CI** — Vite doesn't type-check. Your build succeeds with type errors. Always run `tsc --noEmit` before or alongside `vite build`.
-
-2. **SPA routing 404s** — Refreshing `/inventory` returns 404 from Nginx because the file doesn't exist. Fix: `try_files $uri /index.html` (see Section 8).
-
-3. **Env vars not updating** — `VITE_*` vars are baked at build time. Changed the API URL? Rebuild. For runtime config, serve a `/config.json` from your API.
-
-4. **Large bundle from barrel exports** — If `@ooh/ui` re-exports everything from one `index.ts`, Vite may not tree-shake well. Use direct imports: `import { Button } from "@ooh/ui/button"` not `import { Button } from "@ooh/ui"`.
-
-5. **MapLibre CSS missing** — MapLibre needs its CSS imported explicitly:
-```typescript
-import "maplibre-gl/dist/maplibre-gl.css";
-```
-
-6. **Proxy only works in dev** — `server.proxy` is dev-only. In production, Nginx/your reverse proxy must handle the routing.
-
-7. **CORS confusion** — In dev, the proxy avoids CORS. In production without a proxy (separate domains), your NestJS API must set CORS headers. Pick one strategy and stick with it.
-
-## 12) Vite vs Next.js — Decision Framework
-
-When to use which:
-
-| Choose Vite + React when... | Choose Next.js when... |
-|-----------------------------|----------------------|
-| Internal tool / dashboard | Public-facing marketing site |
-| No SEO needed | SEO is critical |
-| All data via API (React Query) | Need server-side data fetching |
-| Small team, simple deployment | Team has Next.js experience |
-| Want full control over architecture | Want conventions/guardrails |
-| Static hosting is fine | Need edge/serverless features |
-
-For OOH Manager: internal tool, NestJS API owns all business logic, 1-2 devs, simple GCP deployment → **Vite is the right call**.
-
-## 13) Practice Tasks
-
-1. **Scaffold a project.** Run `pnpm create vite@latest` with the `react-ts` template. Start the dev server. Change a component and observe HMR.
-
-2. **Add path aliases.** Configure `@/` alias in both `vite.config.ts` and `tsconfig.json`. Create a component in `src/components/` and import it using the alias.
-
-3. **Set up routing.** Install `react-router-dom`. Create 3 pages with a shared layout (sidebar + outlet). Add a catch-all redirect. Test that browser refresh works on a nested route.
-
-4. **Configure API proxy.** Add a proxy rule for `/api` pointing to a local server (or use a mock). Verify requests from the browser go through the proxy without CORS issues.
-
-5. **Production build.** Run `vite build`. Inspect the `dist/` output. Serve it with `vite preview`. Verify routing works, assets load, and the bundle is split as expected.
-
-6. **Docker deployment.** Write a multi-stage Dockerfile (build with Node, serve with Nginx). Include an Nginx config with SPA catch-all and asset caching. Build and run the container.
+1. Build `apps/web` with Vite + React + TypeScript and set up `@` path alias.
+2. Add TanStack Router with 3 feature routes and a protected layout route.
+3. Integrate one typed endpoint call from `packages/contracts` via TanStack Query.
+4. Add one form using shared Zod schema and React Hook Form resolver.
+5. Configure Cloudflare Pages SPA fallback and verify refresh works on nested route.
 
 ---
 

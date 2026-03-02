@@ -1,241 +1,277 @@
-# 14 - Microservices and DevOps for TypeScript Production Systems
+# 14 - Service Architecture and DevOps for OOH Manager
 
-This lesson focuses on operating real services: architecture decisions, delivery safety, runtime operations, and cost control.
+This lesson translates generic microservices advice into the architecture you are actually working with:
 
----
+- Vite SPA (`apps/web`)
+- NestJS API (`apps/api`)
+- NestJS workers (`apps/worker`)
+- PostgreSQL/PostGIS + Redis + object storage
 
-## 1) Decision model: modular monolith vs microservices
-
-Default to a modular monolith until clear pressure exists.
-
-### Start with modular monolith when
-
-- one team owns most backend domains
-- release cadence can be shared
-- data model is still changing quickly
-- platform operations capacity is limited
-
-### Split into microservices when
-
-- domains have stable boundaries and separate ownership
-- teams need independent deploy/release windows
-- scaling profile differs by domain (for example, search vs checkout)
-- blast-radius isolation is worth added complexity
-
-### Scorecard
-
-Give each item a 0-2 score. `>= 8` usually justifies service split.
-
-1. bounded contexts are clear
-2. teams require independent deployments
-3. one domain has distinct scaling needs
-4. observability and on-call are mature
-5. CI/CD and security controls are standardized
-
-If score is low, improve monolith boundaries first.
+It focuses on production behavior, not theory.
 
 ---
 
-## 2) Reference runtime architecture
+## 1) Architecture Decision: Modular Services, Not Service Sprawl
 
-```text
-Clients -> Edge (Gateway/BFF)
-          -> Domain services (auth, orders, billing, catalog)
-          -> Async workers (emails, reconciliations, exports)
+OOH Manager is not a giant microservice mesh. It uses a pragmatic split:
 
-Shared platform components:
-- queue/broker
-- cache (Redis)
-- object storage
-- metrics/log/trace pipeline
-- secrets manager
-```
+- **web** service for UI delivery
+- **api** service for synchronous business logic
+- **worker** service for asynchronous jobs
 
-Guidelines:
+Why this split works:
 
-- service boundaries align with business capabilities
-- each service owns its data schema and migrations
-- synchronous calls for user-critical paths; async messaging for side effects
+- API latency path is isolated from background load
+- workers can scale independently by queue pressure
+- team complexity stays manageable for a small engineering group
 
-Flutter analogy: Gateway/BFF is like shaping backend responses to match UI screen needs instead of exposing raw domain internals.
+Avoid premature split into many tiny services until domain ownership and scaling pressure clearly require it.
 
 ---
 
-## 3) Deployment and runtime strategies
+## 2) Responsibility Boundaries
 
-Choose the simplest strategy that meets risk and traffic requirements.
+### `apps/web` (Vite SPA)
 
-### Deployment strategies
+- route rendering and UX
+- form state and client behavior
+- typed API calls via shared contracts
 
-- `rolling`: default for low-risk changes
-- `blue-green`: safer cutover for high-risk releases
-- `canary`: gradual traffic shift with SLO guardrails
+### `apps/api` (NestJS)
 
-### Runtime platform choices
+- business invariants (reservation transitions, permissions)
+- transactional state changes
+- auth and authorization
+- outbox event creation
 
-| Platform | Good fit | Tradeoff |
+### `apps/worker` (NestJS + BullMQ)
+
+- external side effects (CRM, Slack, email)
+- export generation
+- retries/backoff orchestration
+
+Hard boundary rule: if it affects money, permissions, availability, or audit, it belongs in backend service code, never only in frontend.
+
+---
+
+## 3) Acronyms You Should Be Comfortable With
+
+| Acronym | Meaning | Why it matters |
 |---|---|---|
-| Kubernetes | many services/teams, advanced routing | highest ops complexity |
-| ECS/Fargate | AWS teams wanting managed containers | platform-specific constraints |
-| Serverless | bursty/event workloads, small teams | cold starts and runtime limits |
-
-### Safe rollout rules
-
-- ship backward-compatible DB changes first
-- then deploy code that uses the new schema
-- gate progressive rollout on error-rate and latency SLOs
-- auto-stop rollout on SLO burn
+| **SLO** | Service Level Objective | target for latency/error reliability |
+| **SLI** | Service Level Indicator | measured value used to check SLO |
+| **DLQ** | Dead Letter Queue | retry-exhausted jobs requiring handling |
+| **RBAC** | Role-Based Access Control | backend authorization model |
+| **RCA** | Root Cause Analysis | post-incident learning artifact |
+| **MTTR** | Mean Time To Recovery | incident recovery speed metric |
 
 ---
 
-## 4) CI/CD pipeline for production safety
+## 4) API and Worker Runtime Patterns
 
-Minimum pipeline stages:
+### API runtime priorities
 
-1. format/lint/type-check
-2. unit + integration tests
-3. build immutable artifact/container image
-4. dependency and image vulnerability scan
-5. deploy to staging
-6. smoke + contract tests
-7. progressive production deployment
-8. post-deploy verification (SLIs + key journeys)
+- low and predictable p95 latency
+- strict request validation
+- transactional correctness
+- quick response (defer heavy side effects)
 
-Policy gates:
+### Worker runtime priorities
 
-- block deploy if critical vulnerabilities are open
-- block deploy if migration is not backward-compatible
-- block deploy if error budget is already exhausted
+- throughput and retry safety
+- idempotent side effects
+- queue backlog control
+- resilience to dependency flakiness
 
-Example release metadata to attach to each deploy:
+A request path should do only what is required for immediate user correctness; everything else should be queued.
+
+---
+
+## 5) Queue-Driven Side Effects (Operational Pattern)
+
+Use outbox + BullMQ:
+
+1. API transaction mutates domain data and inserts outbox event
+2. worker claims event and enqueues/executes side effect
+3. retry transient failures with backoff
+4. move exhausted failures to inspectable failed channel
+
+This pattern prevents event loss after DB commit and keeps API endpoints responsive.
+
+---
+
+## 6) Deployment Strategy (Preview -> Production)
+
+### Preview environments per PR
+
+- preview SPA URL
+- preview API/worker deployment
+- isolated env vars and test data
+
+### Production deployment
+
+- merge to `main` triggers deploy pipelines
+- API and worker deployed as separate services
+- post-deploy health checks gate completion
+
+Safe rollout rules:
+
+1. deploy backward-compatible schema first
+2. deploy app code using new schema
+3. remove old schema path later (expand/contract)
+
+---
+
+## 7) CI/CD Pipeline Requirements
+
+Minimum required pipeline stages:
+
+1. lint + typecheck
+2. unit/integration tests
+3. build artifacts
+4. migration checks
+5. preview deploy and smoke checks
+6. production deploy with post-deploy verification
+
+Block deployment when:
+
+- required checks fail
+- migration is unsafe
+- critical security issues are unresolved
+
+Attach release metadata:
 
 - commit SHA
-- changelog summary
-- schema migration version
-- feature-flag toggles
-- rollback command/runbook link
+- migration version
+- changed queues/features
+- rollback/runbook link
 
 ---
 
-## 5) Security and secrets management
+## 8) Observability and On-Call Readiness
 
-Security controls should be built into delivery, not added later.
+Every service should emit:
 
-Required controls:
+- structured logs with request/correlation IDs
+- latency/error/throughput metrics
+- queue lag and retry metrics (worker)
+- health/readiness endpoints
 
-- TLS for all external and internal traffic
-- strong service-to-service authentication (JWT/mTLS/identity-based auth)
-- least-privilege IAM per service
-- webhook signature verification + replay protection
-- audit logging for admin and auth actions
+Alert on:
 
-Secrets practices:
+- API latency SLO breach
+- elevated 5xx error rates
+- queue lag growth
+- DLQ spike
+- DB connection saturation
 
-- secrets in dedicated manager (not git, not plain env files in repos)
-- short-lived credentials where possible
-- automated rotation with monitoring
-- access scoped to service identity and environment
-
-Never put secrets in application logs, traces, or error payloads.
+If alerting is noisy or missing, incidents will either be ignored or discovered by users first.
 
 ---
 
-## 6) Rollback and failure handling
+## 9) Reliability Controls (Must-Have)
 
-Rollback is a first-class production path.
+1. Timeouts on outbound calls
+2. Retry only transient failures
+3. Circuit breaker for unstable dependencies
+4. Idempotency keys for side effects
+5. Graceful shutdown for deploy/scale events
+6. DLQ/failure-channel runbook
 
-Rollback playbook:
+Graceful shutdown matters because deploys and autoscaling are normal, not exceptional.
 
-1. detect SLO regression during rollout
-2. stop traffic progression
-3. rollback to last known good artifact
-4. verify recovery via dashboards and synthetic checks
-5. capture timeline and follow-up actions
+---
 
-DB migration safety:
+## 10) Security Controls
 
+Application layer:
+
+- JWT validation
+- RBAC policies in guards/services
+- audit logging for critical actions
+- rate limiting for sensitive endpoints
+
+Platform layer:
+
+- secrets outside source code
+- least privilege service credentials
+- environment isolation
+- secure file access with signed URLs
+
+Security posture is additive: platform controls do not replace backend policy enforcement.
+
+---
+
+## 11) Cost and Scaling Discipline
+
+Practical scaling order:
+
+1. optimize query/index/queue configuration
+2. scale worker replicas for queue lag
+3. scale API replicas for latency pressure
+4. scale DB tier when query and pool tuning no longer sufficient
+
+Track:
+
+- cost per API request
+- cost per processed job
+- idle capacity percentage
+- logging/metrics volume growth
+
+Tie cost regressions to release metadata to find causes quickly.
+
+---
+
+## 12) Incident and Rollback Playbook
+
+When SLO regression occurs:
+
+1. detect (alert)
+2. stabilize (pause rollout / reduce load)
+3. rollback to last known good deploy if needed
+4. validate recovery with dashboards + smoke tests
+5. document RCA and preventive actions
+
+For migrations:
+
+- avoid destructive schema changes in same release as major app behavior changes
 - prefer expand/contract migrations
-- keep old and new code paths compatible during transition
-- avoid destructive schema changes in same release as app changes
 
-Runtime resilience baseline:
-
-- timeouts on all outbound calls
-- retries with exponential backoff + jitter for transient failures
-- circuit breaker on unstable dependencies
-- DLQ for retry-exhausted async jobs
-- graceful shutdown for deploy/scale events
+Rollback should be rehearsed, not improvised.
 
 ---
 
-## 7) Cost controls for microservice environments
+## 13) Common Anti-Patterns
 
-Service growth without cost discipline becomes an outage risk.
-
-Cost levers:
-
-- right-size CPU/memory requests and limits
-- autoscale by latency/queue depth, not CPU alone
-- reduce cross-service chatty calls (aggregate or cache)
-- enforce data-retention tiers for logs and traces
-- use queue buffering to smooth spikes instead of overprovisioning
-
-FinOps checks per service:
-
-- cost per request/job
-- top expensive dependencies
-- idle resource percentage
-- logging volume and high-cardinality metric waste
-
-Tie cost changes to release metadata so regressions are traceable.
+1. **Too many services too early**: operational overhead without business value.
+2. **Shared DB ownership without boundaries**: unclear ownership and unsafe coupling.
+3. **Synchronous dependency chains in hot paths**: high latency and cascading failures.
+4. **No idempotency for external calls**: duplicates during retries.
+5. **No queue isolation**: one workload starves all others.
+6. **No runbooks**: incidents depend on tribal knowledge.
 
 ---
 
-## 8) Production checklists
+## 14) Flutter/Dart Mental Mapping
 
-### Service readiness checklist
-
-- health endpoints (`/livez`, `/readyz`) implemented
-- structured logs with correlation IDs
-- metrics for latency/traffic/errors/saturation
-- distributed tracing enabled for critical paths
-- SLOs and alert policies documented
-- runbooks for incident, rollback, and dependency outage
-- secrets loaded only from secure secret store
-- idempotency strategy for external side effects
-
-### Delivery readiness checklist
-
-- CI checks required and green
-- vulnerability scans pass policy
-- staged rollout configured with auto-abort
-- rollback command tested recently
-- migration reviewed for backward compatibility
-- ownership and on-call escalation path confirmed
-
----
-
-## 9) Anti-patterns to avoid
-
-- splitting into many services without ownership model
-- sharing one database schema across "independent" services
-- synchronous service call chains in hot request paths
-- no idempotency keys for payment/webhook-style side effects
-- shipping canary without SLO guardrails
-- treating rollback as manual improvisation
-
----
-
-## 10) Flutter/Dart mental mapping
-
-| Backend ops concept | Flutter/Dart analogy |
+| Backend operations concept | Flutter analogy |
 |---|---|
-| bounded context service | feature module ownership |
-| gateway/BFF shaping responses | repository adapting data for screen flows |
-| staged canary release | gradual feature rollout cohorts |
-| idempotency key for side effects | duplicate-tap protection semantics |
+| API/worker split | separate UI and background processing concerns |
+| queue lag scaling | scaling isolate workers for heavy task backlog |
+| gradual rollout with health checks | staged release with observability gates |
+| runbook-based incident response | production release checklist + hotfix flow |
 
-Useful for communication across teams, but production architecture should always be justified by backend reliability and operational constraints.
+The key shift is shared state and multi-user concurrency: failures affect everyone, not one device session.
+
+---
+
+## 15) Practice Tasks
+
+1. Draw boundary contracts for web/api/worker and list forbidden cross-boundary shortcuts.
+2. Implement one outbox-driven side effect and verify retry behavior under simulated dependency failures.
+3. Add SLO alerts for API latency, 5xx rate, and queue lag.
+4. Write and test a rollback runbook for a bad worker deploy.
+5. Add release metadata artifact to CI/CD and include migration + rollback references.
 
 ---
 

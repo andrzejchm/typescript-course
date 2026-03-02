@@ -1,35 +1,35 @@
-# Lesson 20: Production Exercises
+# Lesson 20: Production Exercises for the OOH Manager Stack
 
-Build this sequence as one progressive backend project. Each phase adds production concerns, not just language features.
+Build this sequence as one progressive fullstack project. Each phase mirrors the actual architecture you just learned: NestJS API + worker, PostgreSQL/PostGIS, Redis/BullMQ, and Vite SPA with shared contracts.
 
 ---
 
 ## How to Work Through This Lesson
 
-1. Start from a clean branch of your course project.
-2. Complete exercises in order.
-3. Keep each phase releasable (tests green, no TODO stubs on critical paths).
-4. Treat acceptance criteria as required behavior, not suggestions.
+1. Start from a clean branch.
+2. Complete phases in order.
+3. Keep each phase releasable (tests green, no critical TODO stubs).
+4. Treat acceptance criteria as required behavior.
 
-Recommended commands (adapt to your project scripts):
+Suggested commands (adapt to your scripts):
 
 ```bash
-npm run typecheck
-npm run lint
-npm test
+pnpm typecheck
+pnpm lint
+pnpm test
 ```
 
 ---
 
-## Quality Gates (Apply to Every Exercise)
+## Quality Gates (Apply to Every Phase)
 
 - **Type safety**: strict TypeScript passes with no ignored errors.
-- **Boundary validation**: request payloads and env vars validated at runtime.
-- **Error consistency**: all failures use one response envelope and stable codes.
-- **Observability basics**: structured logs include request ID and route latency.
+- **Contract safety**: shared schemas validate runtime inputs/outputs.
+- **Error consistency**: stable API error shape with request IDs.
+- **Observability**: structured logs include correlation/request identifiers.
 - **Verification evidence**: include commands run and outcomes.
 
-Do not move to the next phase until all gates pass.
+Do not move to next phase until all gates pass.
 
 ---
 
@@ -37,144 +37,151 @@ Do not move to the next phase until all gates pass.
 
 | Phase | Focus | Main Deliverable |
 |---|---|---|
-| 01 | Service foundation | Express app skeleton with versioned routing and health endpoints |
-| 02 | Validation and errors | Centralized validation and error middleware with stable contracts |
-| 03 | PostgreSQL integration | CRUD with parameterized SQL, migrations, and indexes |
-| 04 | Transactional workflows | Multi-step operation wrapped in transaction with rollback safety |
-| 05 | Resilience | Rate limiting, retry policy, timeout budgets, idempotency keys |
-| 06 | Async processing | Queue-backed background jobs with retry and dead-letter handling |
-| 07 | GraphQL layer | GraphQL API with DataLoader and schema governance rules |
-| 08 | Operational hardening | Graceful shutdown, readiness checks, dashboards/alerts checklist |
+| 01 | Monorepo foundation | `apps/web`, `apps/api`, `apps/worker`, `packages/contracts` skeleton |
+| 02 | NestJS boundaries | Zod-validated API endpoints with guards and consistent errors |
+| 03 | PostgreSQL + Drizzle | Migrations, constraints, query functions, and indexes |
+| 04 | Transactional workflow | Lock-safe reservation transition with rollback on failure |
+| 05 | Redis resilience | Distributed rate limiting + idempotent writes |
+| 06 | BullMQ async architecture | Queue-backed jobs with retry, DLQ/failure handling, outbox flow |
+| 07 | Vite SPA integration | Typed API client + TanStack Query + route protection |
+| 08 | Operations hardening | Graceful shutdown, health checks, deployment and incident checklist |
 
 ---
 
 ## Detailed Exercises
 
-### 01 - Service Foundation
+### 01 - Monorepo Foundation
 
-Create a maintainable API skeleton:
+Create base workspace structure:
 
-- `src/app.ts` for middleware and routes
-- `src/server.ts` for startup/shutdown
-- `/api/v1` route namespace
-- `/health` and `/ready` endpoints
-
-Acceptance criteria:
-
-- app starts and serves `GET /health` with `200`
-- route namespace is versioned (`/api/v1/...`)
-- app module can be imported in tests without opening a port
-
-How to verify:
-
-- run service locally and call `GET /health`
-- run integration test that imports app and asserts `200`
-
-### 02 - Validation and Error Contract
-
-Add runtime schemas for request and environment validation.
+- `apps/api` (NestJS)
+- `apps/worker` (NestJS worker)
+- `apps/web` (Vite + React)
+- `packages/contracts` (shared Zod schemas + typed client)
 
 Acceptance criteria:
 
-- invalid body returns `422` with field-level details
-- unknown routes return a consistent not-found error shape
-- uncaught errors map to generic `500` response with request ID
+- all workspaces install and run basic dev command
+- one shared schema imports successfully in API and web
+- root scripts can run typecheck/lint/test across workspaces
 
 How to verify:
 
-- send malformed JSON payload and assert error envelope
-- hit nonexistent endpoint and assert not-found contract
+- run workspace-level scripts from repo root
+- import a shared contract in two apps and compile
 
-### 03 - PostgreSQL Integration
+### 02 - NestJS Boundaries and Validation
 
-Introduce PostgreSQL-backed persistence for a core resource (for example, tasks or orders).
+Build one feature module (`offers` or `reservations`) with proper request boundary validation.
 
 Acceptance criteria:
 
-- migrations create schema and constraints
-- all SQL is parameterized (`$1`, `$2`, ...)
-- list and detail queries are indexed for expected access pattern
+- input validated with Zod/nestjs-zod
+- protected endpoint guarded by JWT + role check
+- invalid payload returns stable `400/422` error contract
 
 How to verify:
 
-- run migrations on clean database
-- execute CRUD tests against real Postgres
-- capture one `EXPLAIN ANALYZE` for a list endpoint query
+- send invalid payloads and assert error shape
+- call protected route with/without valid token
 
-### 04 - Transactional Workflow
+### 03 - PostgreSQL + Drizzle Layer
 
-Implement a two-step write flow that must be atomic (for example, create order + reserve inventory).
+Add persistent schema and query layer.
 
 Acceptance criteria:
 
-- both writes commit on success
-- any failure triggers rollback
-- conflict path returns explicit `409` or domain-specific error code
+- migration creates tables with constraints (`NOT NULL`, `UNIQUE`, `CHECK`, `FK`)
+- query functions live in domain folders (`queries/<domain>/...`)
+- at least one hot-path query has supporting index
 
 How to verify:
 
-- write test that injects failure in step two and confirms no partial data
+- run migrations on a clean DB
+- run integration tests against real Postgres
+- attach one `EXPLAIN ANALYZE` for list/read path
 
-### 05 - Resilience Controls
+### 04 - Transactional Reservation Workflow
 
-Protect the API from retries, bursts, and flaky dependencies.
+Implement lock-safe state transition flow (example: `free -> option -> reserved -> sold`).
 
 Acceptance criteria:
 
-- route-level rate limit returns `429` with retry hint
-- outbound dependency calls use timeout + exponential backoff with jitter
-- create endpoint supports `Idempotency-Key` and deduplicates writes
+- uses transaction boundary
+- uses row lock (`FOR UPDATE`) or equivalent lock-safe pattern
+- conflicting update path returns explicit domain error (`409` or equivalent)
 
 How to verify:
 
-- run repeated request script and observe rate-limit behavior
-- force timeout from dependency mock and verify retry policy
-- send duplicate idempotent requests and confirm one logical write
+- run concurrent transition test and prove no double-booking
+- inject failure mid-transaction and prove rollback
 
-### 06 - Async Jobs and Queueing
+### 05 - Redis Resilience Controls
 
-Move a slow side effect to background processing.
+Add distributed runtime protections.
 
 Acceptance criteria:
 
-- API returns quickly with accepted/queued status
-- worker processes job with retry policy
-- poison jobs are isolated (dead-letter or failure state)
+- route-level rate limiting returns `429` with retry hint
+- create/update mutation supports `Idempotency-Key`
+- cache-aside pattern used for one read endpoint with TTL
 
 How to verify:
 
-- enqueue a job and confirm eventual completion state
-- simulate worker failure and confirm retry then dead-letter behavior
+- run repeated requests and observe throttling
+- send duplicate idempotent requests and confirm single logical write
+- verify cache hit/miss behavior and invalidation on writes
 
-### 07 - GraphQL with Production Guardrails
+### 06 - BullMQ + Outbox Flow
 
-Add a GraphQL endpoint for read-heavy use cases.
+Move slow side effects to worker queue processing.
 
 Acceptance criteria:
 
-- schema supports pagination and explicit nullability
-- related-field resolution avoids N+1 via DataLoader
-- deprecated fields are marked with deprecation reason
+- API enqueues job and returns quickly
+- worker processes with retry/backoff
+- retry-exhausted jobs are inspectable (DLQ or failed-state strategy)
+- outbox pattern ensures no event loss after DB commit
 
 How to verify:
 
-- run one query that would cause N+1 and show batched execution in logs
-- run schema diff check after adding/deprecating fields
+- simulate transient failure and observe retry behavior
+- simulate permanent failure and observe failure channel
+- verify outbox row lifecycle (`pending -> processing -> delivered/failed`)
+
+### 07 - Vite SPA + Typed API Integration
+
+Connect frontend to backend with shared contracts.
+
+Acceptance criteria:
+
+- frontend uses typed client from `packages/contracts`
+- TanStack Query manages server-state lifecycle
+- protected routes enforce auth-aware behavior in UI
+- form validation reuses shared Zod schema
+
+How to verify:
+
+- break a contract intentionally and observe compile/runtime failure
+- confirm loading/error/success UI states for one feature page
+- refresh nested route and confirm SPA fallback works
 
 ### 08 - Operational Hardening
 
-Finish with service runtime safety and observability checks.
+Finish with runtime and release safety.
 
 Acceptance criteria:
 
-- graceful shutdown drains in-flight requests and closes DB pool
-- readiness endpoint fails when dependencies are unavailable
-- service emits structured logs and core metrics
+- graceful shutdown drains requests/jobs and closes DB/Redis handles
+- readiness endpoint reflects dependency health
+- structured logs and core metrics are emitted
+- deploy checklist for preview/prod is documented
 
 How to verify:
 
-- send `SIGTERM` during active requests and confirm graceful completion
-- disable DB dependency and confirm readiness returns non-`200`
+- send `SIGTERM` during active request/job and confirm graceful behavior
+- break one dependency and assert readiness fails
+- run deployment dry run checklist with rollback steps
 
 ---
 
@@ -182,11 +189,11 @@ How to verify:
 
 - tests added/updated and passing
 - typecheck and lint passing
-- migration or schema changes documented
-- rollback plan for breaking changes
-- short note on trade-offs made in that phase
+- schema/migration changes documented
+- rollback strategy documented for risky changes
+- short note on trade-offs made
 
-The goal is not just code that works locally; the goal is code that can run safely in production.
+Goal: not just code that works locally, but code that can run safely in production.
 
 ---
 

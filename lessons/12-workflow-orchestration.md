@@ -1,328 +1,278 @@
-# 12 - Workflow Orchestration in TypeScript
+# 12 - Workflow Orchestration in the OOH Manager Stack
 
-Workflow orchestration is what you use when business processes outlive a single process lifetime.
+Workflow orchestration is how you make multi-step business processes reliable when process restarts, retries, and external failures are normal.
 
-If a service restarts mid-flight, work must continue safely without duplicate side effects.
+In OOH Manager, orchestration is not optional: reservation state transitions, outbox delivery, export generation, and integration syncs all rely on it.
 
 ---
 
-## 1) Durable execution model
+## 1) What "Workflow Orchestration" Means Here
 
-A durable workflow engine is a persisted state machine:
+A workflow is a multi-step process with:
 
-- state is stored in DB (not memory)
-- each step transition is recorded
-- retries are scheduled with backoff
-- cancellation and resume are explicit states
+- explicit states
+- durable progress tracking
+- retry behavior
+- idempotency controls
+- failure and compensation rules
 
-Common states:
+If a worker crashes at step 3 of 5, your system must resume safely without duplicated external side effects.
+
+---
+
+## 2) Acronyms You Should Know
+
+| Acronym | Meaning | Why it matters |
+|---|---|---|
+| **DAG** | Directed Acyclic Graph | workflow steps with dependencies |
+| **TTL** | Time To Live | expiry for temporary holds/events |
+| **DLQ** | Dead Letter Queue | failed tasks after max retries |
+| **SLA/SLO** | Service Level Agreement/Objectives | operational reliability targets |
+| **Idempotency** | safe repeated execution | crucial for retryable side effects |
+| **Outbox** | post-commit event table | prevents event loss after DB commit |
+
+---
+
+## 3) OOH Manager Workflow Boundaries
+
+### API-side orchestration (synchronous)
+
+- validate request + permissions
+- open DB transaction
+- mutate domain state (offers/reservations)
+- insert outbox events
+- commit transaction
+
+### Worker-side orchestration (asynchronous)
+
+- claim work from queue/outbox
+- call external dependencies (CRM/Slack/email/AI)
+- retry transient failures
+- persist status and audit trail
+
+Hard separation rule: API handles immediate user-path correctness; worker handles eventual side effects.
+
+---
+
+## 4) Reservation State Machine (Core Domain Example)
 
 ```text
-pending -> running -> completed
-                 \-> failed
-                 \-> cancelling -> cancelled
-                 \-> paused -> running
+free -> option -> reserved -> sold
 ```
 
-Durability rule: if you cannot replay from persisted state after a crash, it is not a workflow engine yet.
+Rules:
+
+- transitions are server-side only
+- transitions use row lock + transaction
+- temporary option holds use TTL/expiry cleanup
+
+Why this matters: without lock-safe transitions, two users can reserve the same media simultaneously.
 
 ---
 
-## 2) Persisted state machine schema
+## 5) Durable Workflow Storage Pattern
 
-Use explicit workflow and step records.
+Even when using BullMQ, you still need domain durability in PostgreSQL.
+
+Typical tables:
+
+- `reservations` / `offers` domain tables
+- `outbox_events` for guaranteed delivery after commit
+- optional `workflow_runs` table for complex custom orchestration metadata
+
+Outbox example:
 
 ```sql
-CREATE TYPE workflow_status AS ENUM (
-  'pending',
-  'running',
-  'paused',
-  'completed',
-  'failed',
-  'cancelling',
-  'cancelled'
-);
-
-CREATE TABLE workflows (
-  id UUID PRIMARY KEY,
-  workflow_name TEXT NOT NULL,
-  status workflow_status NOT NULL DEFAULT 'pending',
-  input_json JSONB NOT NULL,
-  output_json JSONB,
-  next_run_at TIMESTAMPTZ,
-  cancel_requested_at TIMESTAMPTZ,
-  last_error TEXT,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-CREATE TABLE workflow_steps (
-  workflow_id UUID NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
-  step_name TEXT NOT NULL,
-  status workflow_status NOT NULL DEFAULT 'pending',
-  attempt_count INT NOT NULL DEFAULT 0,
-  idempotency_key TEXT,
-  started_at TIMESTAMPTZ,
-  finished_at TIMESTAMPTZ,
-  output_json JSONB,
-  last_error TEXT,
-  PRIMARY KEY (workflow_id, step_name)
-);
-
-CREATE TABLE workflow_events (
-  id BIGSERIAL PRIMARY KEY,
-  workflow_id UUID NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
-  step_name TEXT,
+CREATE TABLE outbox_events (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   event_type TEXT NOT NULL,
-  payload_json JSONB,
+  aggregate_type TEXT NOT NULL,
+  aggregate_id UUID NOT NULL,
+  payload_json JSONB NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  available_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ```
 
-Indexes to support scheduling:
+---
 
-```sql
-CREATE INDEX idx_workflows_runnable
-  ON workflows (status, next_run_at)
-  WHERE status IN ('pending', 'running', 'paused');
+## 6) Transaction + Outbox Pattern (No Event Loss)
 
-CREATE INDEX idx_workflow_events_lookup
-  ON workflow_events (workflow_id, created_at DESC);
-```
+### Problem without outbox
+
+1. API updates DB
+2. API crashes before sending external event
+3. state changed, event lost
+
+### Solution with outbox
+
+1. same DB transaction writes domain change + outbox row
+2. worker later reads outbox row and delivers side effect
+3. status updated to delivered/failed/retry
+
+This guarantees: if domain commit happened, delivery intent is persisted.
 
 ---
 
-## 3) Execution loop with retries and backoff
+## 7) BullMQ Orchestration Model
 
-Execution should be tick-based and resumable.
+In this stack, BullMQ is execution infrastructure:
 
-```typescript
-type StepExecutor = (ctx: {
-  workflowId: string;
-  stepName: string;
-  idempotencyKey: string;
-  heartbeat: () => Promise<void>;
-}) => Promise<unknown>;
+- queue stores pending jobs
+- worker executes jobs
+- retry/backoff is configurable per job
+- queue separation isolates workloads
 
-const MAX_ATTEMPTS = 8;
+Recommended queue groups:
 
-function computeBackoffMs(attempt: number): number {
-  const base = 500;
-  const max = 60_000;
-  const exp = Math.min(max, base * 2 ** (attempt - 1));
-  const jitter = Math.floor(Math.random() * 300);
-  return exp + jitter;
-}
+- `exports`
+- `notifications`
+- `crm-sync`
+- `ai`
+- `reservations`
+- `outbox`
 
-async function runStepWithRetry(
-  workflowId: string,
-  stepName: string,
-  executor: StepExecutor,
-  attemptCount: number
-): Promise<{ status: "completed" } | { status: "retry_scheduled" } | { status: "failed" }> {
-  const attempt = attemptCount + 1;
-  const idempotencyKey = `${workflowId}:${stepName}`;
-
-  try {
-    await executor({
-      workflowId,
-      stepName,
-      idempotencyKey,
-      heartbeat: async () => {
-        await markStepHeartbeat(workflowId, stepName);
-      },
-    });
-
-    await markStepCompleted(workflowId, stepName, attempt);
-    return { status: "completed" };
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    await markStepFailed(workflowId, stepName, attempt, message);
-
-    if (attempt >= MAX_ATTEMPTS) {
-      await markWorkflowFailed(workflowId, message);
-      return { status: "failed" };
-    }
-
-    await scheduleWorkflowRetry(workflowId, computeBackoffMs(attempt), message);
-    return { status: "retry_scheduled" };
-  }
-}
-```
-
-Operational notes:
-
-- retry only transient failures
-- do not retry validation/domain errors forever
-- cap attempts and use DLQ for poison workflows
+Do not run all job types in one queue with same concurrency policy.
 
 ---
 
-## 4) Cancellation and resume semantics
+## 8) Retry Strategy and Failure Classification
 
-Cancellation should be cooperative and explicit.
+Retry only transient failures:
 
-Cancellation contract:
+- timeout/network issues
+- upstream `429` / `503`
+- temporary dependency outage
 
-- API marks `cancel_requested_at`
-- worker checks flag between steps and before retries
-- workflow moves `running -> cancelling -> cancelled`
+Do not endlessly retry:
 
-Resume contract:
+- schema validation errors
+- permission/auth failures
+- irrecoverable domain errors
 
-- clear cancellation flag
-- set status to `pending`
-- keep completed step rows
-- continue from first non-completed step
+Policy baseline:
 
-If a step calls an external API that cannot be interrupted, finish/timeout that call, then stop before the next side effect.
+- exponential backoff with jitter
+- max attempts capped
+- move to DLQ/failed state + alert after exhaustion
 
 ---
 
-## 5) Idempotency rules for side effects
+## 9) Idempotency for Side Effects
 
-Assume at-least-once execution in distributed systems.
+At-least-once execution means duplicates can happen. Side effects must be idempotent.
 
-Idempotency checklist per side-effect step:
+Pattern:
 
-- deterministic `idempotencyKey` from business identity
-- upstream API supports idempotency key header/body
-- local dedupe table or unique constraint
-- store provider response by key for replay-safe retries
-
-Example SQL dedupe:
+1. derive deterministic idempotency key from business identity
+2. record key in dedupe table with unique constraint
+3. skip/replay safely if key already processed
 
 ```sql
 CREATE TABLE external_call_dedupe (
   idempotency_key TEXT PRIMARY KEY,
   provider TEXT NOT NULL,
-  response_json JSONB NOT NULL,
+  response_json JSONB,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ```
 
 ---
 
-## 6) Dependency graphs and scheduling
+## 10) Scheduling and Time-Based Work
 
-Many workflows are DAGs, not simple chains.
+Common scheduled tasks:
 
-Minimal node model:
+- option hold expiry cleanup
+- reminders and notifications
+- integration sync batches
+- export generation retries
 
-```typescript
-type Graph = Record<string, string[]>; // node -> dependencies
-
-function getRunnableSteps(graph: Graph, completed: Set<string>, running: Set<string>): string[] {
-  return Object.keys(graph).filter((step) => {
-    if (completed.has(step) || running.has(step)) {
-      return false;
-    }
-
-    const deps = graph[step] ?? [];
-    return deps.every((dep) => completed.has(dep));
-  });
-}
-```
-
-Safety requirements:
-
-- validate DAG is acyclic at registration time
-- cap fan-out concurrency per workflow and per dependency
-- enforce per-step timeout and heartbeat timeout
+Use delayed/repeat jobs where timing is approximate.
+Use DB-driven scheduler logic where timing must reflect transactional truth.
 
 ---
 
-## 7) Compensation patterns (Saga)
+## 11) Compensation (When Partial Success Happened)
 
-For multi-step business flows, define compensating actions where possible.
+In real workflows, step 3 can fail after step 1 and 2 succeeded.
+
+Compensation pattern:
+
+1. define compensating action per irreversible step where possible
+2. emit compensation event and audit status
+3. surface partial-failure state explicitly
 
 Example:
 
-1. reserve inventory
-2. capture payment
-3. create shipment
+- reservation changed -> external CRM sync failed permanently
+- reservation remains valid
+- CRM sync marked failed, retried, then escalated for manual action
 
-If shipment fails:
-
-- void/refund payment
-- release inventory reservation
-- mark workflow `failed` with compensation result
-
-Store compensation status as first-class events:
-
-- `compensation.started`
-- `compensation.completed`
-- `compensation.failed`
-
-Compensation is not perfect rollback. It is explicit damage control for partial success.
+Compensation is controlled damage management, not perfect rollback.
 
 ---
 
-## 8) Dead-letter queue (DLQ) and replay
+## 12) Observability for Workflows
 
-Move exhausted workflows to DLQ with full context.
+Minimum instrumentation:
 
-DLQ payload should include:
+- correlation IDs linking HTTP request -> outbox event -> queue job
+- queue lag metrics (oldest waiting job age)
+- success/failure/retry counters per job type
+- processing duration histograms
+- DLQ growth alerts
 
-- `workflowId`
-- failed `stepName`
-- `attemptCount`
-- `lastError`
-- snapshot of relevant input
-
-Operations runbook:
-
-1. inspect DLQ item and classify failure type
-2. patch code/config/dependency if systemic
-3. replay only idempotent-safe workflows
-4. track replay outcome metrics
-
-Never bulk replay without idempotency validation.
+Without this, you cannot debug production workflow incidents quickly.
 
 ---
 
-## 9) When to adopt a managed workflow engine
+## 13) Runbooks You Should Have
 
-Use a custom engine when workflows are few and simple.
+1. replay outbox events safely
+2. drain/stop workers during deploy
+3. investigate queue backlog
+4. classify and process DLQ items
+5. disable specific integration temporarily (feature flag/circuit breaker)
 
-Adopt managed platforms (Temporal, Inngest, Trigger.dev, cloud-native engines) when you need:
-
-- many long-running workflows across teams
-- strong durability/replay guarantees out of the box
-- visibility tooling and operational primitives (timeouts, retries, cron, signals)
-- lower maintenance burden than custom scheduler internals
-
-Decision rule:
-
-- if orchestration code is becoming your product's hidden platform, move to a managed engine
+If a workflow issue happens at 3 AM, runbook quality matters more than architecture diagrams.
 
 ---
 
-## 10) Production checklist
+## 14) Common Pitfalls
 
-- Persist every state transition before/after step execution
-- Enforce idempotency for all external side effects
-- Retry transient failures with capped exponential backoff + jitter
-- Support cancellation and resume through explicit state transitions
-- Instrument logs/metrics/traces with `workflowId`, `stepName`, `attempt`
-- Use heartbeat + timeout to detect stuck workers
-- Route retry-exhausted workflows to DLQ
-- Implement compensation for irreversible partial failures
-- Validate DAG definitions and concurrency limits
-- Document runbooks for pause, resume, replay, and incident response
+1. **No idempotency keys** -> duplicate emails/CRM updates/payments.
+2. **Outbox missing** -> events lost between DB commit and external call.
+3. **Single queue for all workloads** -> starvation and high latency variance.
+4. **Retrying everything** -> endless poison-message loops.
+5. **No correlation IDs** -> impossible cross-service debugging.
+6. **No compensation path** -> partial failures become silent data drift.
 
 ---
 
-## 11) Flutter/Dart mental mapping
+## 15) Flutter/Dart Mental Mapping
 
-| Flutter/Dart concept | Workflow orchestration equivalent |
+| Workflow concept | Flutter analogy |
 |---|---|
-| Cubit/BLoC explicit states | persisted workflow state machine |
-| app lifecycle pause/resume | pause/cancel/resume semantics in workflow rows |
-| `Future.wait` | DAG fan-out with dependency tracking |
-| retry interceptor | step-level retry policy with idempotency and backoff |
+| explicit workflow states | Cubit/BLoC state machine |
+| retry/backoff | HTTP retry interceptor policy |
+| persisted workflow state | storing state beyond app process lifecycle |
+| queue worker | background isolate/task runner |
+| compensation flow | explicit error recovery path |
 
-Useful analogy for onboarding, but backend behavior must be designed for process restarts and at-least-once execution.
+Analogy is useful, but backend orchestration must survive process crashes and distributed retries.
+
+---
+
+## 16) Practice Tasks
+
+1. Implement DB transaction + outbox insert for one mutation endpoint.
+2. Build `outbox` worker that claims pending events and sends external notification.
+3. Add idempotency dedupe table and enforce it in worker processing.
+4. Configure retry/backoff policy and validate transient vs permanent error handling.
+5. Add queue lag and DLQ alerts for one critical workflow.
 
 ---
 

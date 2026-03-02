@@ -1,517 +1,376 @@
-# 13 - Redis & BullMQ — Caching, Queues, and Real-Time Messaging
+# 13 - Redis & BullMQ for OOH Manager
 
-Redis is the infrastructure layer that powers caching, job queues, rate limiting, and pub/sub messaging in most production TypeScript backends. BullMQ builds on Redis to give you durable, retryable job processing.
+Redis and BullMQ are the async backbone of the stack.
 
-This lesson covers Redis fundamentals, practical caching and rate limiting patterns, and production job queue design with BullMQ.
+In OOH Manager, anything slow, retryable, or integration-heavy goes through queues so API latency stays predictable.
 
 ---
 
-## 1) What is Redis?
+## 1) How Redis and BullMQ Are Used in This Stack
 
-Redis is an in-memory key-value data store that runs as a separate server process.
+Redis roles:
 
-Key properties:
+- BullMQ queue storage (jobs, states, retries)
+- Distributed rate limiting (`@nestjs/throttler` Redis backend)
+- Short-lived state with TTL (for temporary holds, counters, dedupe windows)
 
-- **Sub-millisecond reads/writes** because everything lives in RAM
-- **Data structures built in** — not just strings, but hashes, lists, sets, sorted sets
-- **Expiration (TTL)** on any key — data can auto-delete after a time window
-- **Pub/sub messaging** — broadcast messages between server instances
-- **Single-threaded event loop** — no lock contention, operations are atomic
+BullMQ roles:
 
-**Flutter analogy:** think of `shared_preferences` but shared across all your backend servers, with expiration, rich data structures, and running on a separate machine.
+- Background jobs (exports, notifications, CRM sync, AI tasks)
+- Retry/backoff policies for transient failures
+- Concurrency control per queue
+- Delayed/scheduled jobs
 
-**Not a replacement for PostgreSQL.** Redis is complementary:
+Architecture summary:
 
-| Concern | PostgreSQL | Redis |
+- API enqueues jobs
+- Worker consumes jobs from Redis-backed queues
+- PostgreSQL remains the source of truth for business state
+
+---
+
+## 2) Acronyms You Need
+
+| Acronym | Meaning | Why it matters |
 |---|---|---|
-| Role | Source of truth | Fast access layer |
-| Storage | Disk (durable) | RAM (volatile by default) |
-| Query model | SQL, joins, indexes | Key-based lookup, data structures |
-| Use case | Persistent business data | Caching, queues, sessions, counters |
+| **TTL** | Time To Live | Redis key expiration (auto-delete) |
+| **DLQ** | Dead Letter Queue | Jobs that exhausted retries |
+| **SLO** | Service Level Objective | Reliability target (latency/error budget) |
+| **HPA** | Horizontal Pod Autoscaler | General autoscaling concept (more replicas) |
+| **QoS** | Quality of Service | Throughput/latency/retry behavior for queues |
+| **At-least-once** | Delivery guarantee | A job can run more than once; handlers must be idempotent |
 
 ---
 
-## 2) When to Use Redis (and When Not)
+## 3) Redis Fundamentals (What Matters in Production)
 
-### Use Redis for
+Redis is an in-memory key-value server with atomic operations.
 
-- **Caching** — API responses, DB query results, LLM outputs
-- **Session storage** — user sessions shared across server instances
-- **Rate limiting** — count requests per IP within a time window
-- **Job queues** — BullMQ uses Redis as its backing store
-- **Pub/sub messaging** — broadcast events between services
-- **Leaderboards / counters** — sorted sets with atomic increments
-- **Distributed locks** — coordinate access across multiple processes
+What makes it useful for backend infrastructure:
 
-### Don't use Redis for
+- very low-latency reads/writes
+- built-in structures (string/hash/list/set/sorted set)
+- key expiration (`EXPIRE`, TTL)
+- atomic counters (`INCR`)
 
-- **Primary data storage** — it's in-memory, data loss risk on restart without persistence
-- **Complex queries** — no SQL, no joins, no ad-hoc filtering
-- **Large datasets that don't fit in RAM** — Redis stores everything in memory
+What Redis is not:
+
+- not your main relational database
+- not for complex joins/ad-hoc analytics
+- not for large permanent blobs
+
+Flutter analogy: Redis is like a fast app-wide shared cache service, not like your durable SQLite/Drift database.
 
 ---
 
-## 3) Setup
-
-### Install Redis
+## 4) Basic Redis Setup and Usage
 
 ```bash
-# macOS
-brew install redis
-brew services start redis
-
-# Docker (recommended for consistency)
+# local
 docker run --name redis -p 6379:6379 -d redis:7
 
-# Verify
-redis-cli ping  # should return PONG
+# verify
+redis-cli ping
 ```
-
-### Install the Node.js client
 
 ```bash
-npm install ioredis
+pnpm add ioredis
 ```
-
-`ioredis` is the production-standard Redis client for Node.js — it supports clustering, sentinels, pipelining, and Lua scripting.
-
----
-
-## 4) Core Operations
 
 ```typescript
 import Redis from "ioredis";
 
-const redis = new Redis(); // localhost:6379 by default
-// or: new Redis(process.env.REDIS_URL)
+export const redis = new Redis(process.env.REDIS_URL ?? "redis://localhost:6379");
+
+await redis.set("health:redis", "ok", "EX", 30);
+const value = await redis.get("health:redis");
 ```
 
-### Strings (most basic — like a `Map<string, string>`)
-
-```typescript
-// Set a value
-await redis.set("user:123", JSON.stringify({ name: "Alice", role: "admin" }));
-
-// Set with expiration (TTL)
-await redis.set("user:123", JSON.stringify(data), "EX", 3600); // expires in 1 hour
-
-// Get a value
-const user = JSON.parse((await redis.get("user:123")) ?? "null");
-```
-
-### Key management
-
-```typescript
-// Check existence
-await redis.exists("user:123"); // 1 (exists) or 0 (doesn't)
-
-// Delete
-await redis.del("user:123");
-
-// TTL (time to live)
-await redis.ttl("user:123"); // seconds remaining, -1 = no expiry, -2 = key doesn't exist
-
-// Set expiry on existing key
-await redis.expire("user:123", 600); // 10 minutes from now
-```
+Always set TTL for cache-like keys unless permanence is required.
 
 ---
 
-## 5) Data Structures
+## 5) Caching Pattern You Will Actually Use
 
-Redis isn't just key-value strings — it has built-in data structures that map to common backend needs.
-
-### Hash (structured data without JSON serialization)
+Use cache-aside for expensive reads.
 
 ```typescript
-await redis.hset("user:123", { name: "Alice", role: "admin", loginCount: "5" });
-await redis.hget("user:123", "name");        // "Alice"
-await redis.hgetall("user:123");             // { name: "Alice", role: "admin", loginCount: "5" }
-await redis.hincrby("user:123", "loginCount", 1); // atomic increment → 6
-```
-
-### List (queue or stack)
-
-```typescript
-await redis.lpush("queue:emails", "email1", "email2"); // push left
-await redis.rpop("queue:emails");                        // pop right (FIFO queue)
-await redis.lrange("queue:emails", 0, -1);              // get all items
-```
-
-### Set (unique values)
-
-```typescript
-await redis.sadd("online:users", "user:123", "user:456");
-await redis.sismember("online:users", "user:123"); // 1 (true)
-await redis.smembers("online:users");                // ["user:123", "user:456"]
-```
-
-### Sorted Set (leaderboard)
-
-```typescript
-await redis.zadd("leaderboard", 100, "alice", 85, "bob", 120, "charlie");
-await redis.zrevrange("leaderboard", 0, 9);          // top 10, highest first
-await redis.zincrby("leaderboard", 5, "alice");      // add 5 points to alice
-await redis.zrank("leaderboard", "alice");            // rank (0-indexed, lowest first)
-```
-
-### Data structure mapping
-
-| Redis structure | TypeScript equivalent | Use case |
-|---|---|---|
-| String | `Map<string, string>` | Cache, sessions, simple values |
-| Hash | `Record<string, string>` | User profiles, config, structured data |
-| List | `Array<string>` | Message queues, activity feeds |
-| Set | `Set<string>` | Online users, tags, unique tracking |
-| Sorted Set | `Map<string, number>` sorted by value | Leaderboards, priority queues, time-series |
-
----
-
-## 6) Caching Patterns
-
-### Cache-aside (most common)
-
-The application checks the cache first, falls back to the database on miss, and populates the cache for next time.
-
-```typescript
-async function getUser(id: string): Promise<User> {
-  // 1. Check cache
-  const cached = await redis.get(`user:${id}`);
-  if (cached) return JSON.parse(cached);
-
-  // 2. Cache miss — fetch from DB
-  const user = await db.query("SELECT * FROM users WHERE id = $1", [id]);
-
-  // 3. Store in cache with TTL
-  await redis.set(`user:${id}`, JSON.stringify(user), "EX", 300); // 5 min
-
-  return user;
-}
-```
-
-### Cache invalidation (the hard part)
-
-> "There are only two hard things in computer science: cache invalidation and naming things."
-
-When data changes, delete the stale cache entry:
-
-```typescript
-async function updateUser(id: string, data: Partial<User>): Promise<User> {
-  const user = await db.query(
-    "UPDATE users SET name = $1 WHERE id = $2 RETURNING *",
-    [data.name, id],
-  );
-
-  // Invalidate cache — next read will repopulate
-  await redis.del(`user:${id}`);
-
-  return user;
-}
-```
-
-### Other patterns (brief overview)
-
-- **Write-through:** write to cache and DB simultaneously — cache is always fresh, but every write pays the cache cost
-- **Read-through:** cache itself fetches from DB on miss — requires a caching layer that supports it
-- **Stale-while-revalidate:** serve stale data immediately, refresh in background — good for high-traffic endpoints where slight staleness is acceptable
-
----
-
-## 7) Rate Limiting with Redis
-
-Redis atomic increment + expiration makes rate limiting straightforward:
-
-```typescript
-async function isRateLimited(
-  ip: string,
-  limit: number,
-  windowSec: number,
-): Promise<boolean> {
-  const key = `ratelimit:${ip}`;
-  const current = await redis.incr(key);
-
-  if (current === 1) {
-    // First request in this window — set expiration
-    await redis.expire(key, windowSec);
+async function getOfferById(id: string) {
+  const key = `offer:${id}`;
+  const cached = await redis.get(key);
+  if (cached) {
+    return JSON.parse(cached);
   }
 
-  return current > limit;
+  const offer = await dbQueryOfferById(id); // PostgreSQL read
+  if (!offer) {
+    return null;
+  }
+
+  await redis.set(key, JSON.stringify(offer), "EX", 300);
+  return offer;
+}
+
+async function updateOffer(id: string, patch: Record<string, unknown>) {
+  const updated = await dbUpdateOffer(id, patch);
+  await redis.del(`offer:${id}`); // explicit invalidation
+  return updated;
 }
 ```
 
-### Express middleware
-
-```typescript
-app.use(async (req, res, next) => {
-  if (await isRateLimited(req.ip, 100, 60)) {
-    // 100 requests per minute
-    return res.status(429).json({ error: "Too many requests" });
-  }
-  next();
-});
-```
+Important: cache invalidation is part of your write path design, not an afterthought.
 
 ---
 
-## 8) Pub/Sub (Real-Time Messaging)
+## 6) Distributed Rate Limiting in NestJS
 
-Redis pub/sub lets one server publish a message and all subscribed servers receive it instantly.
-
-```typescript
-// Publisher (one Redis connection)
-const pub = new Redis();
-await pub.publish(
-  "notifications",
-  JSON.stringify({ userId: "123", message: "New task assigned" }),
-);
-
-// Subscriber (must be a DIFFERENT connection — subscribe blocks the connection)
-const sub = new Redis();
-sub.subscribe("notifications");
-sub.on("message", (channel, message) => {
-  const data = JSON.parse(message);
-  console.log(`Channel ${channel}:`, data);
-});
-```
-
-**Important:** a Redis connection in subscribe mode can only listen — it cannot run other commands. Always use separate connections for pub and sub.
-
-**Flutter analogy:** like Dart `Stream<T>` but across multiple server instances. One server publishes, all subscribed servers receive.
-
----
-
-## 9) BullMQ — Production Job Queues
-
-### What is BullMQ?
-
-BullMQ is a Redis-based job queue library for Node.js. It separates job creation (producer) from job execution (worker).
-
-Built-in capabilities:
-
-- Retries with exponential backoff
-- Delayed and scheduled jobs
-- Job priorities
-- Concurrency control
-- Rate limiting
-- Job progress tracking
-- Dead letter queues
-- Repeatable jobs (cron)
-
-**Flutter analogy:** like `WorkManager` on Android or `BGTaskScheduler` on iOS, but for backend services — durable, retryable background processing.
-
-### Setup
+For multi-instance APIs, memory-only rate limiting is not enough. Use Redis-backed throttling.
 
 ```bash
-npm install bullmq
+pnpm add @nestjs/throttler @nest-lab/throttler-storage-redis
 ```
 
-### Basic producer and worker
-
 ```typescript
-import { Queue, Worker, Job } from "bullmq";
+import { Module } from "@nestjs/common";
+import { APP_GUARD } from "@nestjs/core";
+import { ThrottlerGuard, ThrottlerModule } from "@nestjs/throttler";
+import { ThrottlerStorageRedisService } from "@nest-lab/throttler-storage-redis";
 
-const connection = { host: "localhost", port: 6379 };
-
-// Producer: add jobs to the queue
-const emailQueue = new Queue("emails", { connection });
-
-await emailQueue.add("send-welcome", {
-  to: "alice@example.com",
-  subject: "Welcome!",
-  body: "Thanks for signing up",
-});
-
-// Worker: process jobs from the queue
-const worker = new Worker(
-  "emails",
-  async (job: Job) => {
-    console.log(`Sending email to ${job.data.to}`);
-    await sendEmail(job.data);
-    console.log(`Email sent: ${job.id}`);
-  },
-  {
-    connection,
-    concurrency: 5, // process 5 jobs simultaneously
-  },
-);
-
-worker.on("completed", (job) => console.log(`Job ${job.id} completed`));
-worker.on("failed", (job, err) => console.error(`Job ${job?.id} failed:`, err));
-```
-
----
-
-## 10) BullMQ Advanced Patterns
-
-### Retries with backoff
-
-```typescript
-await emailQueue.add("send-welcome", data, {
-  attempts: 3,
-  backoff: {
-    type: "exponential",
-    delay: 1000, // 1s, 2s, 4s
-  },
-});
-```
-
-### Delayed jobs
-
-```typescript
-// Send reminder in 24 hours
-await reminderQueue.add("send-reminder", data, {
-  delay: 24 * 60 * 60 * 1000,
-});
-```
-
-### Job priorities
-
-```typescript
-await queue.add("critical-task", data, { priority: 1 }); // processed first
-await queue.add("normal-task", data, { priority: 10 }); // processed later
-```
-
-### Rate limiting on the worker
-
-```typescript
-const worker = new Worker("api-calls", processor, {
-  connection,
-  limiter: {
-    max: 10, // max 10 jobs
-    duration: 1000, // per second
-  },
-});
-```
-
-### Job progress tracking
-
-```typescript
-const worker = new Worker(
-  "import",
-  async (job) => {
-    const items = job.data.items;
-    for (let i = 0; i < items.length; i++) {
-      await processItem(items[i]);
-      await job.updateProgress(Math.round((i / items.length) * 100));
-    }
-  },
-  { connection },
-);
-
-// Check progress from another service
-const job = await Job.fromId(queue, jobId);
-console.log(job.progress); // 45
-```
-
-### Repeatable jobs (cron)
-
-```typescript
-await queue.add(
-  "daily-report",
-  {},
-  {
-    repeat: {
-      pattern: "0 9 * * *", // every day at 9 AM
-    },
-  },
-);
-```
-
----
-
-## 11) BullMQ for Workflow Orchestration
-
-BullMQ can chain dependent jobs using `FlowProducer` — this connects directly to the patterns from lesson 12.
-
-```typescript
-import { FlowProducer } from "bullmq";
-
-const flow = new FlowProducer({ connection });
-
-await flow.add({
-  name: "store-results",
-  queueName: "storage",
-  data: {},
-  children: [
-    {
-      name: "analyze-with-llm",
-      queueName: "llm",
-      data: {},
-      children: [
-        {
-          name: "fetch-data",
-          queueName: "fetcher",
-          data: { url: "https://api.example.com/data" },
-        },
-      ],
-    },
+@Module({
+  imports: [
+    ThrottlerModule.forRoot({
+      throttlers: [{ ttl: 60_000, limit: 120 }],
+      storage: new ThrottlerStorageRedisService(process.env.REDIS_URL!),
+    }),
   ],
-});
-// Execution order: fetch-data → analyze-with-llm → store-results
+  providers: [{ provide: APP_GUARD, useClass: ThrottlerGuard }],
+})
+export class AppModule {}
 ```
 
-Children must complete before their parent starts. Each job in the flow gets its own retry policy, worker, and concurrency settings.
+Tune limits by endpoint risk:
+
+- tighter on login/acceptance endpoints
+- looser on read-heavy endpoints
 
 ---
 
-## 12) BullMQ Dashboard
+## 7) BullMQ Core Mental Model
 
-Bull Board gives you a visual UI for monitoring queues, jobs, and failures.
+BullMQ separates producers and consumers:
+
+- **Queue/producer**: adds jobs
+- **Worker/consumer**: processes jobs
+- **Redis**: stores job state and scheduling metadata
+
+At-least-once semantics means duplicates are possible. Processors must be idempotent.
+
+---
+
+## 8) NestJS + BullMQ Integration
 
 ```bash
-npm install @bull-board/express @bull-board/api
+pnpm add @nestjs/bullmq bullmq
 ```
+
+### Queue registration
 
 ```typescript
-import { createBullBoard } from "@bull-board/api";
-import { BullMQAdapter } from "@bull-board/api/bullMQAdapter";
-import { ExpressAdapter } from "@bull-board/express";
+// queues.module.ts
+import { Module } from "@nestjs/common";
+import { BullModule } from "@nestjs/bullmq";
 
-const serverAdapter = new ExpressAdapter();
-serverAdapter.setBasePath("/admin/queues");
-
-createBullBoard({
-  queues: [new BullMQAdapter(emailQueue), new BullMQAdapter(importQueue)],
-  serverAdapter,
-});
-
-app.use("/admin/queues", serverAdapter.getRouter());
-// Visit http://localhost:3000/admin/queues
+@Module({
+  imports: [
+    BullModule.forRoot({
+      connection: {
+        url: process.env.REDIS_URL,
+      },
+    }),
+    BullModule.registerQueue(
+      { name: "exports" },
+      { name: "notifications" },
+      { name: "crm-sync" },
+      { name: "ai" },
+      { name: "outbox" },
+    ),
+  ],
+  exports: [BullModule],
+})
+export class QueuesModule {}
 ```
 
-This gives you real-time visibility into job counts, failure reasons, retry history, and processing rates.
+### Producer example (API side)
+
+```typescript
+import { InjectQueue } from "@nestjs/bullmq";
+import { Injectable } from "@nestjs/common";
+import { Queue } from "bullmq";
+
+@Injectable()
+export class ExportService {
+  constructor(@InjectQueue("exports") private readonly exportsQueue: Queue) {}
+
+  async enqueueOfferExport(offerId: string, userId: string) {
+    await this.exportsQueue.add(
+      "generate-offer-pdf",
+      { offerId, userId },
+      {
+        attempts: 5,
+        backoff: { type: "exponential", delay: 1000 },
+        removeOnComplete: 1000,
+        removeOnFail: 5000,
+      },
+    );
+  }
+}
+```
+
+### Worker processor example
+
+```typescript
+import { Processor, WorkerHost } from "@nestjs/bullmq";
+import { Job } from "bullmq";
+
+@Processor("exports")
+export class ExportsProcessor extends WorkerHost {
+  async process(job: Job<{ offerId: string; userId: string }>) {
+    if (job.name !== "generate-offer-pdf") {
+      return;
+    }
+
+    await job.updateProgress(10);
+
+    // 1) read offer snapshot from PostgreSQL
+    // 2) render PDF
+    // 3) upload to R2
+    // 4) update DB with file reference
+
+    await job.updateProgress(100);
+  }
+}
+```
 
 ---
 
-## 13) Production Considerations
+## 9) Queue Topology (Recommended)
 
-### Redis persistence
+Use domain queues, not one giant queue:
 
-- **RDB snapshots** — periodic point-in-time snapshots to disk (default). Fast recovery, but you lose data since last snapshot.
-- **AOF (append-only file)** — logs every write operation. More durable, slower recovery.
-- **RDB + AOF** — use both for best durability with reasonable recovery time.
+- `exports` - heavy document generation
+- `notifications` - email/slack notifications
+- `crm-sync` - external CRM integration jobs
+- `ai` - AI enrichment/drafting jobs
+- `reservations` - reservation-side async tasks
+- `outbox` - guaranteed delivery of post-commit events
 
-### High availability
+Why split:
 
-- **Redis Sentinel** — automatic failover with master/replica monitoring
-- **Redis Cluster** — horizontal scaling across multiple nodes with automatic sharding
+- different concurrency and retry needs
+- failures in one queue do not starve others
+- clearer observability and on-call debugging
 
-### Memory management
+---
 
-- Set `maxmemory` in Redis config to prevent OOM
-- Choose an eviction policy: `allkeys-lru` (evict least recently used) is a safe default for caches
-- Monitor memory usage with `redis-cli info memory`
+## 10) Idempotency Rules for Job Processors
 
-### BullMQ production checklist
+Because jobs may run more than once:
 
-- Always handle `failed` events — unhandled failures are silent
-- Use dead letter queues for jobs that exhaust all retries
-- Use separate Redis connections for Queue and Worker (BullMQ recommendation)
-- Implement graceful shutdown — close workers before process exits:
+1. Build deterministic idempotency keys (example: `offer:{id}:export:{version}`)
+2. Store "already processed" markers in PostgreSQL/Redis
+3. Make external API calls idempotent when provider supports idempotency keys
+4. Keep side effects behind transactional guards where possible
+
+Example dedupe table:
+
+```sql
+CREATE TABLE job_dedupe (
+  idempotency_key TEXT PRIMARY KEY,
+  job_name TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+```
+
+---
+
+## 11) Retries, Backoff, and DLQ Strategy
+
+Not all failures should be retried.
+
+Retry these:
+
+- network timeouts
+- transient upstream `429` / `503`
+- short-lived dependency outages
+
+Do not retry forever:
+
+- validation errors
+- malformed payloads
+- authorization failures
+
+Typical policy:
+
+- `attempts: 3-8`
+- exponential backoff
+- failed-after-max -> DLQ or failed state + alert
+
+Add jitter to avoid retry storms when many jobs fail at once.
+
+---
+
+## 12) Outbox + BullMQ (Reliable Integration Delivery)
+
+Pattern:
+
+1. API transaction updates business data and inserts outbox row
+2. outbox poller claims pending rows
+3. poller enqueues queue jobs (`outbox` queue)
+4. worker performs external call (CRM/email/slack)
+5. marks outbox row delivered or schedules retry
+
+This gives exactly what you want operationally:
+
+- no event loss after DB commit
+- retryability without blocking user request
+- auditable integration state
+
+---
+
+## 13) Monitoring and Operations
+
+Track at least:
+
+- queue depth (waiting jobs)
+- job latency (enqueue -> complete)
+- failure rate per job type
+- retry count distribution
+- worker concurrency saturation
+- Redis memory usage
+
+Useful tooling:
+
+- Bull Board for queue UI
+- structured logs (`jobId`, `queue`, `attempt`, `correlationId`)
+- alerts on queue lag spikes and DLQ growth
+
+---
+
+## 14) Production Checklist
+
+- Separate Redis connections where required (pub/sub or blocked connections)
+- Graceful shutdown (`worker.close()` on SIGTERM)
+- Timeouts on all external calls from workers
+- Queue-specific concurrency and limiter settings
+- Explicit failure handling and alerting
+- TTL policy for temporary Redis keys
+- Memory cap and eviction policy tuned (`allkeys-lru` for cache workloads)
+
+Graceful shutdown example:
 
 ```typescript
 process.on("SIGTERM", async () => {
-  await worker.close(); // finish current jobs, stop accepting new ones
+  await worker.close();
   await redis.quit();
   process.exit(0);
 });
@@ -519,86 +378,40 @@ process.on("SIGTERM", async () => {
 
 ---
 
-## 14) Redis + BullMQ Cheat Sheet
+## 15) Common Pitfalls
 
-### Redis quick reference
-
-| Operation | Command | Notes |
-|---|---|---|
-| Set value | `redis.set(key, value)` | Strings only — JSON.stringify objects |
-| Set with TTL | `redis.set(key, value, "EX", seconds)` | Always set TTL on cache keys |
-| Get value | `redis.get(key)` | Returns `null` if missing |
-| Delete | `redis.del(key)` | Invalidate cache |
-| Increment | `redis.incr(key)` | Atomic — safe for counters |
-| Hash set | `redis.hset(key, field, value)` | Structured data without JSON |
-| Hash get all | `redis.hgetall(key)` | Returns object |
-| Sorted set add | `redis.zadd(key, score, member)` | Leaderboards |
-| Publish | `redis.publish(channel, message)` | Pub/sub |
-| Subscribe | `redis.subscribe(channel)` | Blocks connection |
-
-### BullMQ quick reference
-
-| Operation | Code | Notes |
-|---|---|---|
-| Create queue | `new Queue(name, { connection })` | One queue per job type |
-| Add job | `queue.add(name, data, opts)` | Returns Job instance |
-| Create worker | `new Worker(name, processor, opts)` | Matches queue by name |
-| Retry config | `{ attempts: 3, backoff: { type: "exponential", delay: 1000 } }` | Job options |
-| Delay job | `{ delay: ms }` | Job options |
-| Priority | `{ priority: number }` | Lower = higher priority |
-| Cron job | `{ repeat: { pattern: "cron expression" } }` | Repeatable |
-| Flow | `new FlowProducer({ connection })` | Dependent job chains |
+1. **Assuming exactly-once processing**: BullMQ is at-least-once, so duplicates happen.
+2. **Putting huge payloads in jobs**: keep payload small, store heavy data in DB/object storage.
+3. **Single mega-queue**: mixed workloads starve each other.
+4. **No idempotency keys**: retries create duplicate side effects.
+5. **No backpressure strategy**: queue lag grows silently until users notice.
+6. **Using Redis as primary DB**: breaks durability and queryability expectations.
 
 ---
 
-## 15) Flutter/Dart Mapping
+## 16) Flutter/Dart Mental Mapping
 
-| Flutter/Dart concept | Redis/BullMQ equivalent |
+| Flutter/Dart | Redis/BullMQ equivalent |
 |---|---|
-| `shared_preferences` | Redis strings (`get`/`set`) |
-| `hive` boxes | Redis hashes |
-| `Stream<T>` | Redis pub/sub |
-| `WorkManager` / `BGTaskScheduler` | BullMQ Worker |
-| `Isolate` for heavy computation | BullMQ job in separate worker process |
-| `cached_network_image` | Redis cache-aside pattern |
-| `Cubit`/`BLoC` event processing | BullMQ job processing with state transitions |
-| `retry` package | BullMQ retry with exponential backoff |
+| `shared_preferences` | Redis key-value cache |
+| `Stream<T>` events | Redis pub/sub (non-durable) |
+| `WorkManager` / `BGTaskScheduler` | BullMQ worker |
+| retry policy in Dio | BullMQ attempts + backoff |
+| isolate-heavy background task | dedicated worker process |
 
-These analogies help with onboarding, but remember: backend queues must handle process restarts, at-least-once delivery, and distributed coordination that client-side patterns don't face.
-
----
-
-## 16) Pitfalls
-
-1. **Redis is in-memory** — if it restarts without persistence configured, all data is gone. Enable RDB or AOF for anything you can't afford to lose.
-
-2. **Cache stampede** — when a popular cache key expires, hundreds of requests hit the DB simultaneously. Mitigate with stale-while-revalidate or a distributed lock (only one request refreshes the cache).
-
-3. **BullMQ requires Redis** — no Redis server, no queues. Your job processing is coupled to Redis availability.
-
-4. **Don't store large blobs in Redis** — it's RAM. A 50MB file in Redis is 50MB of memory gone. Store blobs in S3/disk, store the reference in Redis.
-
-5. **Always set TTL on cache keys** — without expiration, cache keys accumulate forever and eventually consume all available memory.
-
-6. **BullMQ job data must be JSON-serializable** — no functions, no class instances, no circular references. Serialize to plain objects before adding to the queue.
-
-7. **Pub/sub messages are fire-and-forget** — if no subscriber is listening when a message is published, it's lost. For durable messaging, use BullMQ queues instead.
+The important difference: backend workers must survive restarts, duplicates, and distributed concurrency.
 
 ---
 
 ## 17) Practice Tasks
 
-1. **Cache-aside pattern.** Set up Redis locally. Write a function that caches PostgreSQL query results in Redis with a 5-minute TTL. Verify that the second call returns from cache (check with `redis-cli MONITOR`).
-
-2. **Rate limiter middleware.** Build an Express middleware that limits each IP to 100 requests per minute using Redis `INCR` and `EXPIRE`. Return 429 when the limit is exceeded. Write tests that verify the limit resets after the window.
-
-3. **Email queue with retries.** Create a BullMQ queue for sending emails. Add a worker with `concurrency: 3` and retry config (3 attempts, exponential backoff). Simulate failures and verify retry behavior.
-
-4. **Job progress API.** Create a BullMQ job that processes a list of items with progress tracking. Expose a `GET /jobs/:id/progress` endpoint that returns the current progress percentage.
-
-5. **Workflow chain.** Use `FlowProducer` to chain three jobs: fetch data → transform data → store results. Verify that each job only starts after its dependency completes.
+1. Build a Redis-backed rate limiter in NestJS and verify behavior under concurrent load.
+2. Create `exports` and `notifications` queues with different retry/concurrency configs.
+3. Implement one idempotent export processor with dedupe table.
+4. Add Bull Board and verify you can inspect failed jobs and retries.
+5. Implement outbox-to-queue flow: DB commit -> outbox row -> enqueue -> worker delivery.
 
 ---
 
 **Previous:** [12-workflow-orchestration.md](./12-workflow-orchestration.md) - Workflow Orchestration  
-**Next:** [14-microservices-devops.md](./14-microservices-devops.md) - Microservices and DevOps
+**Next:** [14-microservices-devops.md](./14-microservices-devops.md) - Service Architecture and DevOps

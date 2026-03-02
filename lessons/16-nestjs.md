@@ -1,985 +1,527 @@
-# 16 - NestJS — Structured Backend Framework
+# 16 - NestJS for the OOH Manager Architecture
 
-NestJS adds structure, dependency injection, modules, and decorators on top of Express. If Express is raw `CustomPainter`, NestJS is Flutter — you can do everything manually, but the framework gives you conventions that scale with team size.
+NestJS is the backbone of both the API and worker apps in OOH Manager.
 
-This lesson covers the core building blocks, maps each one to a Flutter concept you already know, and shows production patterns.
+If Express gives you primitives, NestJS gives you a full architecture system: modules, dependency injection, guards, interceptors, and predictable structure across teams.
 
----
-
-## 1) What NestJS Is and Why It Exists
-
-Express is minimal. It gives you `req`, `res`, `next`, and nothing else. You decide how to organize files, inject dependencies, validate input, and handle errors. That freedom is fine for small services but becomes a liability when teams grow.
-
-NestJS wraps Express (or Fastify) and adds:
-
-- **Decorators** for routing, validation, and metadata
-- **Dependency injection** built into the framework
-- **Modules** for organizing features with clear boundaries
-- **Guards, interceptors, pipes, filters** for cross-cutting concerns
-- **CLI generators** for consistent scaffolding
-
-The result is a framework where two developers on different teams produce structurally similar code. That consistency matters in production.
+For a senior Flutter developer, the fastest way to learn NestJS is to map it to patterns you already use (GetIt, GoRouter guards, Dio interceptors, feature modules).
 
 ---
 
-## 2) Flutter Developer Advantage
+## 1) Where NestJS Sits in This Stack
 
-NestJS will feel familiar. The patterns map directly to tools you already use.
-
-| NestJS | Flutter/Dart | What it does |
-|---|---|---|
-| `@Controller('tasks')` | GoRouter route definition | Maps HTTP paths to handler methods |
-| `@Injectable()` | `@injectable` (Injectable pkg) | Marks a class for DI registration |
-| `@Module({ providers, controllers })` | GetIt module / feature DI registration | Groups related classes and declares dependencies |
-| `@Inject('TOKEN')` | `@Named('token')` in GetIt | Injects a dependency by token instead of type |
-| Constructor injection | Constructor injection via GetIt | Default way to receive dependencies |
-| Guards (`CanActivate`) | GoRouter redirect guards | Block or allow request processing |
-| Interceptors | Dio interceptors | Transform request/response or add cross-cutting logic |
-| Pipes (`ValidationPipe`) | Transformers / validators before business logic | Validate and transform input data |
-| Exception filters | `FlutterError.onError` / ErrorWidget | Centralized error handling |
-| DTOs with `class-validator` | freezed + json_serializable classes | Typed request/response shapes with validation |
-| `ConfigService` | `flutter_dotenv` / `--dart-define` | Environment-based configuration |
-| `@nestjs/swagger` decorators | build_runner code generation | Generate artifacts (API docs) from annotations |
-| Middleware | Express middleware (same concept) | Runs before route matching |
-| Module `exports` | Exposing classes from a package's barrel file | Controls what other modules can access |
-| `Test.createTestingModule` | `setUpAll` with GetIt test registration | Configures DI container for tests |
-| Singleton scope (default) | `GetIt.registerSingleton` | One instance shared across the app |
-| Transient scope | `GetIt.registerFactory` | New instance on every injection |
-| Request scope | Scoped registration per request | New instance per HTTP request |
-
-If you have used Injectable + GetIt in Flutter, NestJS DI will feel like the same system with different syntax.
-
----
-
-## 3) Project Setup
-
-```bash
-npm i -g @nestjs/cli
-nest new my-project
-cd my-project
-npm run start:dev   # watch mode with auto-reload
-```
-
-Generated structure:
+OOH Manager monorepo:
 
 ```text
-src/
-  app.module.ts        # root module — registers all feature modules
-  app.controller.ts    # root controller — handles base routes
-  app.service.ts       # root service — business logic
-  main.ts              # bootstrap — creates app and starts listening
-test/
-  app.e2e-spec.ts      # end-to-end test
+apps/web      -> Vite + React SPA
+apps/api      -> NestJS API (sync request/response business logic)
+apps/worker   -> NestJS worker (async BullMQ job processors)
+
+packages/contracts -> shared Zod schemas + typed client
+packages/db        -> Drizzle schemas + query functions + migrations
 ```
 
-Flutter mapping:
+NestJS responsibilities:
 
-| NestJS file | Flutter equivalent |
-|---|---|
-| `main.ts` | `main.dart` — app entry point |
-| `app.module.ts` | Top-level GetIt registration / `runApp` widget tree root |
-| `app.controller.ts` | Root router / `MaterialApp` route config |
-| `app.service.ts` | App-level repository or use case |
+- enforce business invariants (reservation transitions, offer version rules)
+- enforce security boundaries (auth, RBAC)
+- orchestrate DB + queue interactions
+- expose API docs and health endpoints
+- host worker processors for async integrations
+
+Hard rule from architecture: if behavior affects money, availability, permissions, audit, or external side effects, it belongs in backend service code, not frontend UI code.
 
 ---
 
-## 4) Core Building Blocks
+## 2) Acronyms and Terms You Will See Often
 
-### Controllers
+| Term | Meaning | Why it matters |
+|---|---|---|
+| **DI** | Dependency Injection | NestJS core mechanism for wiring classes |
+| **DTO** | Data Transfer Object | Typed input/output boundary shape |
+| **RBAC** | Role-Based Access Control | Permissions by role |
+| **JWT** | JSON Web Token | Signed token sent in `Authorization` header |
+| **SSO** | Single Sign-On | Azure AD / Microsoft 365 login flow |
+| **IOC container** | Inversion of Control container | Runtime registry that creates/injects providers |
+| **Guard** | Authorization gate | Allows/blocks request before handler runs |
+| **Pipe** | Validation/transformation stage | Ensures input is safe/typed |
+| **Interceptor** | Around-handler wrapper | Logging, timing, response shaping |
 
-Controllers handle HTTP requests. Each method maps to a route.
+---
 
-```typescript
-import {
-  Controller, Get, Post, Patch, Delete,
-  Param, Body, HttpCode, HttpStatus,
-} from '@nestjs/common';
-import { TasksService } from './tasks.service';
-import { CreateTaskDto } from './dto/create-task.dto';
-import { UpdateTaskDto } from './dto/update-task.dto';
+## 3) Flutter-to-NestJS Mapping
 
-@Controller('tasks')
-export class TasksController {
-  constructor(private readonly tasksService: TasksService) {}
+| NestJS | Flutter/Dart equivalent | Purpose |
+|---|---|---|
+| `@Module()` | feature DI module (GetIt registrations) | groups providers/controllers |
+| `@Controller()` + decorators | route table (`GoRoute`) | binds HTTP paths to handlers |
+| `@Injectable()` service | repository/use-case class | domain logic |
+| constructor injection | GetIt constructor injection | dependency wiring |
+| Guard (`CanActivate`) | route redirect/auth guard | access control |
+| Interceptor | Dio interceptor | cross-cutting behavior |
+| Pipe | input parser/validator before use-case | boundary safety |
+| Exception filter | global error handler | consistent error output |
 
-  @Get()
-  findAll() {
-    return this.tasksService.findAll();
-  }
+If you already architect Flutter by feature + DI + guarded routing, NestJS will feel familiar.
 
-  @Get(':id')
-  findOne(@Param('id') id: string) {
-    return this.tasksService.findOne(id);
-  }
+---
 
-  @Post()
-  @HttpCode(HttpStatus.CREATED)
-  create(@Body() dto: CreateTaskDto) {
-    return this.tasksService.create(dto);
-  }
-
-  @Patch(':id')
-  update(@Param('id') id: string, @Body() dto: UpdateTaskDto) {
-    return this.tasksService.update(id, dto);
-  }
-
-  @Delete(':id')
-  @HttpCode(HttpStatus.NO_CONTENT)
-  remove(@Param('id') id: string) {
-    return this.tasksService.remove(id);
-  }
-}
-```
-
-Flutter parallel: this is like defining GoRouter routes, but each route handler lives as a method on the controller class instead of a separate widget.
-
-### Services
-
-Services hold business logic. They are injected into controllers (or other services) via the constructor.
-
-```typescript
-import { Injectable, NotFoundException, Inject } from '@nestjs/common';
-import { Pool } from 'pg';
-import { CreateTaskDto } from './dto/create-task.dto';
-import { UpdateTaskDto } from './dto/update-task.dto';
-
-@Injectable()
-export class TasksService {
-  constructor(@Inject('DATABASE') private readonly db: Pool) {}
-
-  async findAll() {
-    const { rows } = await this.db.query('SELECT * FROM tasks ORDER BY created_at DESC');
-    return rows;
-  }
-
-  async findOne(id: string) {
-    const { rows } = await this.db.query('SELECT * FROM tasks WHERE id = $1', [id]);
-    if (rows.length === 0) {
-      throw new NotFoundException(`Task ${id} not found`);
-    }
-    return rows[0];
-  }
-
-  async create(dto: CreateTaskDto) {
-    const { rows } = await this.db.query(
-      'INSERT INTO tasks (title, description) VALUES ($1, $2) RETURNING *',
-      [dto.title, dto.description ?? null],
-    );
-    return rows[0];
-  }
-
-  async update(id: string, dto: UpdateTaskDto) {
-    await this.findOne(id); // throws if not found
-    const { rows } = await this.db.query(
-      'UPDATE tasks SET title = COALESCE($1, title), description = COALESCE($2, description) WHERE id = $3 RETURNING *',
-      [dto.title, dto.description, id],
-    );
-    return rows[0];
-  }
-
-  async remove(id: string) {
-    await this.findOne(id);
-    await this.db.query('DELETE FROM tasks WHERE id = $1', [id]);
-  }
-}
-```
-
-Flutter parallel: this is a repository class. In Flutter you might have `TasksRepository` registered with GetIt as a singleton. Same pattern here — `@Injectable()` marks it for DI, and the framework handles instantiation.
-
-### Modules
-
-Modules group related controllers, services, and providers. They are the unit of organization.
-
-```typescript
-import { Module } from '@nestjs/common';
-import { TasksController } from './tasks.controller';
-import { TasksService } from './tasks.service';
-
-@Module({
-  controllers: [TasksController],
-  providers: [
-    TasksService,
-    {
-      provide: 'DATABASE',
-      useFactory: () => {
-        const { Pool } = require('pg');
-        return new Pool({ connectionString: process.env.DATABASE_URL });
-      },
-    },
-  ],
-  exports: [TasksService], // makes TasksService available to other modules that import TasksModule
-})
-export class TasksModule {}
-```
-
-Flutter parallel: this is like a feature's DI registration file where you call `getIt.registerSingleton<TasksRepository>(...)`. The `exports` array controls what other modules can access — similar to a Dart package's barrel file that selectively exports public API.
-
-Register feature modules in the root module:
-
-```typescript
-import { Module } from '@nestjs/common';
-import { TasksModule } from './tasks/tasks.module';
-
-@Module({
-  imports: [TasksModule],
-})
-export class AppModule {}
-```
-
-### DTOs and Validation
-
-DTOs define the shape of incoming data. Combined with `class-validator`, they validate at the HTTP boundary.
+## 4) Bootstrapping a NestJS App
 
 ```bash
-npm install class-validator class-transformer
+pnpm add @nestjs/common @nestjs/core @nestjs/platform-express reflect-metadata rxjs
+pnpm add @nestjs/config @nestjs/swagger
+pnpm add zod nestjs-zod
+pnpm add pino nestjs-pino
 ```
 
-```typescript
-// dto/create-task.dto.ts
-import { IsString, IsOptional, MinLength, MaxLength } from 'class-validator';
-
-export class CreateTaskDto {
-  @IsString()
-  @MinLength(1)
-  @MaxLength(200)
-  title: string;
-
-  @IsString()
-  @IsOptional()
-  @MaxLength(2000)
-  description?: string;
-}
-```
+`main.ts` with production-safe defaults:
 
 ```typescript
-// dto/update-task.dto.ts
-import { IsString, IsOptional, MinLength, MaxLength } from 'class-validator';
-
-export class UpdateTaskDto {
-  @IsString()
-  @IsOptional()
-  @MinLength(1)
-  @MaxLength(200)
-  title?: string;
-
-  @IsString()
-  @IsOptional()
-  @MaxLength(2000)
-  description?: string;
-}
-```
-
-Enable validation globally in `main.ts`:
-
-```typescript
-import { NestFactory } from '@nestjs/core';
-import { ValidationPipe } from '@nestjs/common';
-import { AppModule } from './app.module';
+import { NestFactory } from "@nestjs/core";
+import { Logger } from "nestjs-pino";
+import { ZodValidationPipe } from "nestjs-zod";
+import { AppModule } from "./app.module";
 
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule);
+  const app = await NestFactory.create(AppModule, { bufferLogs: true });
 
-  app.useGlobalPipes(new ValidationPipe({
-    whitelist: true,           // strip unknown properties
-    forbidNonWhitelisted: true, // reject unknown properties with 400
-    transform: true,            // auto-transform payloads to DTO instances
-  }));
+  app.useLogger(app.get(Logger));
+  app.useGlobalPipes(new ZodValidationPipe());
+  app.enableCors({
+    origin: ["https://app.example.com"],
+    credentials: true,
+  });
+  app.enableShutdownHooks();
 
-  await app.listen(3000);
+  await app.listen(process.env.PORT ? Number(process.env.PORT) : 4000);
 }
+
 bootstrap();
 ```
 
-Flutter parallel: DTOs with `class-validator` decorators serve the same purpose as freezed classes with `json_serializable` — they define the data shape and enforce constraints. The `ValidationPipe` is like having a global middleware that runs `fromJson` + validation before your logic sees the data.
+---
 
-**class-validator vs Zod**: NestJS supports both. `class-validator` uses decorators and fits naturally with NestJS's decorator-based style. Zod uses function chaining and is more common in plain Express apps (as shown in lesson 07). Use whichever your team prefers — `class-validator` is more "NestJS native."
+## 5) Core Building Blocks (Controller -> Service -> Query)
+
+### Controller: HTTP boundary only
+
+```typescript
+import { Body, Controller, Get, Param, Post } from "@nestjs/common";
+import { OffersService } from "./offers.service";
+import { CreateOfferDto } from "./offers.dto";
+
+@Controller("offers")
+export class OffersController {
+  constructor(private readonly offersService: OffersService) {}
+
+  @Get(":id")
+  findById(@Param("id") id: string) {
+    return this.offersService.findById(id);
+  }
+
+  @Post()
+  create(@Body() dto: CreateOfferDto) {
+    return this.offersService.create(dto);
+  }
+}
+```
+
+### Service: business logic + invariants
+
+```typescript
+import { Injectable, NotFoundException } from "@nestjs/common";
+import { createOffer, findOfferById } from "@ooh/db";
+import { DB } from "../db/db.types";
+import { CreateOfferDto } from "./offers.dto";
+
+@Injectable()
+export class OffersService {
+  constructor(private readonly db: DB) {}
+
+  async findById(id: string) {
+    const offer = await findOfferById(this.db, id);
+    if (!offer) {
+      throw new NotFoundException(`Offer ${id} not found`);
+    }
+    return offer;
+  }
+
+  async create(dto: CreateOfferDto) {
+    // business rules go here, not in controller
+    return createOffer(this.db, dto);
+  }
+}
+```
+
+### Module: wiring
+
+```typescript
+import { Module } from "@nestjs/common";
+import { OffersController } from "./offers.controller";
+import { OffersService } from "./offers.service";
+import { DbModule } from "../db/db.module";
+
+@Module({
+  imports: [DbModule],
+  controllers: [OffersController],
+  providers: [OffersService],
+  exports: [OffersService],
+})
+export class OffersModule {}
+```
 
 ---
 
-## 5) Dependency Injection Deep Dive
+## 6) Zod-First Validation (Shared Contracts)
 
-### Constructor injection (default)
+OOH Manager uses shared Zod schemas in `packages/contracts`.
 
-The most common pattern. Declare the dependency as a constructor parameter and NestJS resolves it.
+Example schema:
+
+```typescript
+import { z } from "zod";
+
+export const createOfferSchema = z.object({
+  clientId: z.string().uuid(),
+  title: z.string().min(1).max(200),
+  budgetCents: z.number().int().positive(),
+});
+```
+
+Use it as NestJS DTO via `nestjs-zod`:
+
+```typescript
+import { createZodDto } from "nestjs-zod";
+import { createOfferSchema } from "@ooh/contracts";
+
+export class CreateOfferDto extends createZodDto(createOfferSchema) {}
+```
+
+Why this matters:
+
+- same schema validates frontend forms, API input, and typed client responses
+- fewer "works in one layer, fails in another" bugs
+- refactors fail at compile time when contracts drift
+
+---
+
+## 7) Dependency Injection Deep Dive
+
+NestJS IOC container resolves dependencies by token (class or custom token).
+
+### Standard provider
 
 ```typescript
 @Injectable()
-export class TasksService {
-  constructor(private readonly tasksService: TasksService) {}
-}
+export class ReservationService {}
 ```
 
-Flutter equivalent: `GetIt.registerSingleton` + constructor injection via Injectable.
-
-### Custom providers
-
-When you need more control over how a dependency is created.
+### Custom provider (factory)
 
 ```typescript
-// useValue — provide a static value (like GetIt.registerSingleton with a pre-built instance)
 {
-  provide: 'API_KEY',
-  useValue: process.env.API_KEY,
-}
-
-// useFactory — provide via factory function (like GetIt.registerFactory)
-{
-  provide: 'DATABASE',
-  useFactory: () => new Pool({ connectionString: process.env.DATABASE_URL }),
-}
-
-// useFactory with injected dependencies (like GetIt.registerFactoryParam)
-{
-  provide: 'DATABASE',
-  useFactory: (config: ConfigService) => new Pool({
-    connectionString: config.get<string>('DATABASE_URL'),
-  }),
-  inject: [ConfigService],
-}
-
-// useClass — swap implementation (like GetIt.registerSingleton<Abstract>(ConcreteImpl()))
-{
-  provide: TasksRepository,
-  useClass: PostgresTasksRepository,
+  provide: "REQUEST_ID_GENERATOR",
+  useFactory: () => () => crypto.randomUUID(),
 }
 ```
 
-### Scopes
+### Scope options
 
-| NestJS scope | Behavior | Flutter/GetIt equivalent |
+| Scope | Behavior | Use when |
 |---|---|---|
-| `DEFAULT` (singleton) | One instance for the entire app | `registerSingleton` / `registerLazySingleton` |
-| `TRANSIENT` | New instance every time it is injected | `registerFactory` |
-| `REQUEST` | New instance per HTTP request | No direct equivalent — closest is a scoped provider per navigation context |
+| `DEFAULT` (singleton) | one instance app-wide | almost always |
+| `TRANSIENT` | new instance per injection | stateless helper needing isolation |
+| `REQUEST` | new instance per HTTP request | request context propagation |
 
-```typescript
-@Injectable({ scope: Scope.TRANSIENT })
-export class ReportGenerator {
-  // new instance every time this is injected
-}
-```
-
-Use `DEFAULT` (singleton) unless you have a specific reason. Request scope has performance implications because it forces all dependents to also be request-scoped.
+Use singleton by default. Request scope can cascade and hurt performance.
 
 ---
 
-## 6) Request Lifecycle — Middleware, Guards, Interceptors, Pipes, Filters
+## 8) Request Lifecycle (Exactly Where Logic Runs)
 
-NestJS processes each request through a defined pipeline:
+NestJS pipeline:
 
 ```text
 Request
-  → Middleware
-    → Guards
-      → Interceptors (before)
-        → Pipes
-          → Controller method
-        → Interceptors (after)
-      → Exception Filters (on error)
+  -> Middleware
+  -> Guards
+  -> Interceptors (before)
+  -> Pipes
+  -> Controller
+  -> Service
+  -> Interceptors (after)
+  -> Exception filters
 Response
 ```
 
-### Middleware
+### Practical rule of thumb
 
-Runs before route matching. Same concept as Express middleware.
+- Middleware: request IDs, low-level request shaping
+- Guards: auth + permissions checks
+- Pipes: validation/coercion
+- Services: business rules and side effects orchestration
+- Interceptors: logs/metrics/timing/response wrapping
+- Filters: final error shaping
+
+---
+
+## 9) Authentication and Authorization Flow
+
+Architecture-level auth pattern:
+
+1. User logs in via Better Auth + Azure AD/Microsoft 365 SSO
+2. Client stores/uses JWT
+3. SPA sends `Authorization: Bearer <token>`
+4. NestJS guard validates token signature and expiry
+5. Guard attaches user context (id, roles, permissions)
+6. RBAC guards/policies gate endpoint access
+
+### JWT guard sketch
 
 ```typescript
-import { Injectable, NestMiddleware } from '@nestjs/common';
-import { Request, Response, NextFunction } from 'express';
-import { v4 as uuidv4 } from 'uuid';
+import { CanActivate, ExecutionContext, Injectable, UnauthorizedException } from "@nestjs/common";
+import { JwtService } from "@nestjs/jwt";
 
 @Injectable()
-export class RequestIdMiddleware implements NestMiddleware {
-  use(req: Request, res: Response, next: NextFunction) {
-    req['id'] = req.headers['x-request-id'] ?? uuidv4();
-    res.setHeader('x-request-id', req['id']);
-    next();
-  }
-}
-```
+export class JwtAuthGuard implements CanActivate {
+  constructor(private readonly jwt: JwtService) {}
 
-Register in a module:
+  async canActivate(context: ExecutionContext): Promise<boolean> {
+    const req = context.switchToHttp().getRequest();
+    const header = req.headers.authorization as string | undefined;
+    const token = header?.startsWith("Bearer ") ? header.slice(7) : null;
 
-```typescript
-import { MiddlewareConsumer, Module, NestModule } from '@nestjs/common';
-
-@Module({ /* ... */ })
-export class AppModule implements NestModule {
-  configure(consumer: MiddlewareConsumer) {
-    consumer.apply(RequestIdMiddleware).forRoutes('*');
-  }
-}
-```
-
-### Guards
-
-Guards decide whether a request should proceed. Return `true` to allow, `false` to reject.
-
-```typescript
-import { Injectable, CanActivate, ExecutionContext, UnauthorizedException } from '@nestjs/common';
-
-@Injectable()
-export class ApiKeyGuard implements CanActivate {
-  canActivate(context: ExecutionContext): boolean {
-    const request = context.switchToHttp().getRequest();
-    const apiKey = request.headers['x-api-key'];
-
-    if (apiKey !== process.env.API_KEY) {
-      throw new UnauthorizedException('Invalid API key');
+    if (!token) {
+      throw new UnauthorizedException("Missing bearer token");
     }
+
+    try {
+      req.user = await this.jwt.verifyAsync(token);
+      return true;
+    } catch {
+      throw new UnauthorizedException("Invalid token");
+    }
+  }
+}
+```
+
+### RBAC guard sketch
+
+```typescript
+import { CanActivate, ExecutionContext, ForbiddenException, Injectable } from "@nestjs/common";
+
+@Injectable()
+export class RolesGuard implements CanActivate {
+  constructor(private readonly allowedRoles: readonly string[]) {}
+
+  canActivate(context: ExecutionContext): boolean {
+    const req = context.switchToHttp().getRequest();
+    const roles = (req.user?.roles ?? []) as string[];
+
+    const allowed = this.allowedRoles.some((role) => roles.includes(role));
+    if (!allowed) {
+      throw new ForbiddenException("Insufficient role");
+    }
+
     return true;
   }
 }
 ```
 
-Apply to a controller or method:
+---
+
+## 10) Data Access Pattern: NestJS + `@ooh/db`
+
+Keep DB query code in `packages/db`, not in controllers.
+
+Recommended layering:
+
+- `packages/db/schema/*` - Drizzle table definitions
+- `packages/db/queries/*` - reusable query functions
+- NestJS service calls query functions and enforces business rules
+
+Benefits:
+
+- query logic reusable across API and worker
+- clear separation of HTTP concerns vs data concerns
+- easier testing in isolation
+
+---
+
+## 11) Async Jobs in NestJS Worker (`@nestjs/bullmq`)
+
+API app enqueues work. Worker app processes jobs.
 
 ```typescript
-@Controller('tasks')
-@UseGuards(ApiKeyGuard)
-export class TasksController { /* ... */ }
+// API side: enqueue
+await this.notificationsQueue.add("send-reservation-email", {
+  reservationId,
+  userId,
+});
 ```
 
-Or globally in `main.ts`:
-
 ```typescript
-app.useGlobalGuards(new ApiKeyGuard());
-```
-
-Flutter parallel: GoRouter's `redirect` callback that checks auth state and redirects to login. Same concept — check a condition before the handler runs.
-
-### Interceptors
-
-Interceptors wrap the handler execution. They can transform the response, add logging, implement caching, or measure timing.
-
-```typescript
-import { Injectable, NestInterceptor, ExecutionContext, CallHandler, Logger } from '@nestjs/common';
-import { Observable, tap } from 'rxjs';
-
-@Injectable()
-export class LoggingInterceptor implements NestInterceptor {
-  private readonly logger = new Logger('HTTP');
-
-  intercept(context: ExecutionContext, next: CallHandler): Observable<any> {
-    const req = context.switchToHttp().getRequest();
-    const { method, url } = req;
-    const start = Date.now();
-
-    return next.handle().pipe(
-      tap(() => {
-        const ms = Date.now() - start;
-        this.logger.log(`${method} ${url} — ${ms}ms`);
-      }),
-    );
+// Worker side: process
+@Processor("notifications")
+export class NotificationsProcessor extends WorkerHost {
+  async process(job: Job<{ reservationId: string; userId: string }>) {
+    // idempotency-safe external call
   }
 }
 ```
 
-Flutter parallel: Dio interceptors that log requests, add auth headers, or retry on failure.
+Why separate app (`apps/worker`):
 
-### Pipes
-
-Pipes validate and transform input before it reaches the controller method.
-
-```typescript
-// Built-in pipes
-@Get(':id')
-findOne(@Param('id', ParseIntPipe) id: number) {
-  // id is guaranteed to be a number — ParseIntPipe rejects non-numeric strings with 400
-  return this.tasksService.findOne(id);
-}
-```
-
-The global `ValidationPipe` (from section 4) is the most important pipe — it validates DTOs automatically.
-
-### Exception Filters
-
-Exception filters catch errors and transform them into HTTP responses.
-
-```typescript
-import {
-  ExceptionFilter, Catch, ArgumentsHost,
-  HttpException, HttpStatus, Logger,
-} from '@nestjs/common';
-
-@Catch()
-export class AllExceptionsFilter implements ExceptionFilter {
-  private readonly logger = new Logger('ExceptionFilter');
-
-  catch(exception: unknown, host: ArgumentsHost) {
-    const ctx = host.switchToHttp();
-    const response = ctx.getResponse();
-    const request = ctx.getRequest();
-
-    const status = exception instanceof HttpException
-      ? exception.getStatus()
-      : HttpStatus.INTERNAL_SERVER_ERROR;
-
-    const message = exception instanceof HttpException
-      ? exception.getResponse()
-      : 'Internal server error';
-
-    this.logger.error(`${request.method} ${request.url} — ${status}`, exception);
-
-    response.status(status).json({
-      statusCode: status,
-      message,
-      timestamp: new Date().toISOString(),
-      path: request.url,
-    });
-  }
-}
-```
-
-Flutter parallel: `FlutterError.onError` and `ErrorWidget.builder` — centralized error handling that catches unhandled exceptions and presents a consistent response.
+- independent scaling from API
+- async load does not block request handlers
+- cleaner operational isolation
 
 ---
 
-## 7) Database Integration
+## 12) Observability in NestJS
 
-### Raw `pg` with custom provider
+Minimum production baseline:
 
-This matches the approach from earlier lessons. Register a `Pool` as a custom provider.
+- structured logs (JSON) with request/job correlation IDs
+- latency and error metrics per endpoint/job
+- distributed traces across API -> DB -> worker
+- health/readiness endpoints
 
-```typescript
-// database.provider.ts
-import { Pool } from 'pg';
+`nestjs-pino` is commonly used for low-overhead structured logging.
 
-export const databaseProvider = {
-  provide: 'DATABASE',
-  useFactory: () => new Pool({
-    connectionString: process.env.DATABASE_URL,
-    max: 20,
-  }),
-};
-```
+Example log fields to include:
 
-```typescript
-// database.module.ts
-import { Module, Global } from '@nestjs/common';
-import { databaseProvider } from './database.provider';
-
-@Global() // makes DATABASE available everywhere without importing DatabaseModule
-@Module({
-  providers: [databaseProvider],
-  exports: [databaseProvider],
-})
-export class DatabaseModule {}
-```
-
-Inject in any service:
-
-```typescript
-constructor(@Inject('DATABASE') private readonly db: Pool) {}
-```
-
-### ORM options
-
-NestJS has official integrations for TypeORM, Prisma, and Sequelize. These add entity mapping, migrations, and query builders. For this course, raw `pg` keeps things explicit and matches what you already know from lesson 11.
+- `requestId`
+- `userId` (if available)
+- `route`
+- `statusCode`
+- `latencyMs`
+- `jobId` / `queue` for worker logs
 
 ---
 
-## 8) Configuration and Environment
+## 13) Configuration (`@nestjs/config`)
 
-```bash
-npm install @nestjs/config
-```
+Load env once, fail fast for missing required config.
 
 ```typescript
-// app.module.ts
-import { Module } from '@nestjs/common';
-import { ConfigModule } from '@nestjs/config';
+import { Module } from "@nestjs/common";
+import { ConfigModule } from "@nestjs/config";
 
 @Module({
   imports: [
     ConfigModule.forRoot({
-      isGlobal: true, // no need to import ConfigModule in every feature module
+      isGlobal: true,
     }),
   ],
 })
 export class AppModule {}
 ```
 
-Use `ConfigService` anywhere:
+Use `getOrThrow` for required values:
 
 ```typescript
-import { Injectable } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
-
-@Injectable()
-export class TasksService {
-  private readonly dbUrl: string;
-
-  constructor(private readonly config: ConfigService) {
-    this.dbUrl = this.config.getOrThrow<string>('DATABASE_URL');
-  }
-}
-```
-
-`getOrThrow` fails fast at startup if the variable is missing. Prefer it over `get` for required config.
-
-Flutter parallel: `flutter_dotenv` for loading `.env` files, or `--dart-define` for compile-time config. `ConfigService` is like a typed wrapper around `dotenv.env['KEY']` that throws if a required value is missing.
-
----
-
-## 9) Testing in NestJS
-
-### Unit testing a service
-
-NestJS provides `Test.createTestingModule` to build a DI container for tests. Override real dependencies with mocks.
-
-```typescript
-import { Test, TestingModule } from '@nestjs/testing';
-import { TasksService } from './tasks.service';
-import { NotFoundException } from '@nestjs/common';
-
-describe('TasksService', () => {
-  let service: TasksService;
-  let mockDb: { query: jest.Mock };
-
-  beforeEach(async () => {
-    mockDb = {
-      query: jest.fn(),
-    };
-
-    const module: TestingModule = await Test.createTestingModule({
-      providers: [
-        TasksService,
-        { provide: 'DATABASE', useValue: mockDb },
-      ],
-    }).compile();
-
-    service = module.get<TasksService>(TasksService);
-  });
-
-  it('returns all tasks', async () => {
-    const tasks = [{ id: '1', title: 'Test' }];
-    mockDb.query.mockResolvedValue({ rows: tasks });
-
-    const result = await service.findAll();
-
-    expect(result).toEqual(tasks);
-    expect(mockDb.query).toHaveBeenCalledWith('SELECT * FROM tasks ORDER BY created_at DESC');
-  });
-
-  it('throws NotFoundException when task does not exist', async () => {
-    mockDb.query.mockResolvedValue({ rows: [] });
-
-    await expect(service.findOne('missing-id')).rejects.toThrow(NotFoundException);
-  });
-});
-```
-
-Flutter parallel: `setUpAll` with GetIt test registration where you replace real repositories with mocks. Same idea — build a test container, swap dependencies, test behavior.
-
-### E2E testing a controller
-
-```typescript
-import { Test, TestingModule } from '@nestjs/testing';
-import { INestApplication, ValidationPipe } from '@nestjs/common';
-import * as request from 'supertest';
-import { AppModule } from '../src/app.module';
-
-describe('Tasks (e2e)', () => {
-  let app: INestApplication;
-
-  beforeAll(async () => {
-    const module: TestingModule = await Test.createTestingModule({
-      imports: [AppModule],
-    })
-      .overrideProvider('DATABASE')
-      .useValue({ query: jest.fn().mockResolvedValue({ rows: [] }) })
-      .compile();
-
-    app = module.createNestApplication();
-    app.useGlobalPipes(new ValidationPipe({ whitelist: true }));
-    await app.init();
-  });
-
-  afterAll(async () => {
-    await app.close();
-  });
-
-  it('POST /tasks validates input', async () => {
-    await request(app.getHttpServer())
-      .post('/tasks')
-      .send({ title: '' })
-      .expect(400);
-  });
-
-  it('GET /tasks returns array', async () => {
-    await request(app.getHttpServer())
-      .get('/tasks')
-      .expect(200)
-      .expect((res) => {
-        expect(Array.isArray(res.body)).toBe(true);
-      });
-  });
-});
+const redisUrl = this.config.getOrThrow<string>("REDIS_URL");
 ```
 
 ---
 
-## 10) Production Patterns
+## 14) Testing Strategy
 
-### Health checks
+### Unit tests (service logic)
 
-```bash
-npm install @nestjs/terminus
-```
+Use `Test.createTestingModule` and override dependencies with mocks.
 
-```typescript
-import { Controller, Get } from '@nestjs/common';
-import { HealthCheck, HealthCheckService, TypeOrmHealthIndicator } from '@nestjs/terminus';
+### Integration tests (HTTP + DB)
 
-@Controller('health')
-export class HealthController {
-  constructor(private health: HealthCheckService) {}
+- supertest for endpoint calls
+- testcontainers for real Postgres/Redis where needed
 
-  @Get()
-  @HealthCheck()
-  check() {
-    return this.health.check([
-      // add indicators for database, redis, external services
-    ]);
-  }
-}
-```
+### Worker tests
 
-### Rate limiting
+- test processor behavior with deterministic job payloads
+- verify retry/idempotency behavior
 
-```bash
-npm install @nestjs/throttler
-```
+Core principle: business rules should be in testable service/query code, not hidden in controller decorators.
 
-```typescript
-import { Module } from '@nestjs/common';
-import { ThrottlerModule, ThrottlerGuard } from '@nestjs/throttler';
-import { APP_GUARD } from '@nestjs/core';
+---
 
-@Module({
-  imports: [
-    ThrottlerModule.forRoot([{ ttl: 60_000, limit: 120 }]),
-  ],
-  providers: [
-    { provide: APP_GUARD, useClass: ThrottlerGuard },
-  ],
-})
-export class AppModule {}
-```
+## 15) Production Patterns You Should Use Early
 
-### CORS
+1. Global validation pipe (Zod)
+2. Global exception filter for consistent error shape
+3. Request ID middleware
+4. JWT + RBAC guards
+5. Rate limiter (`@nestjs/throttler`)
+6. Graceful shutdown hooks
+7. OpenAPI docs via `@nestjs/swagger`
+
+Graceful shutdown pattern:
 
 ```typescript
-// main.ts
-const app = await NestFactory.create(AppModule);
-app.enableCors({
-  origin: ['https://app.example.com'],
-  methods: ['GET', 'POST', 'PATCH', 'DELETE'],
-});
-```
+import { Injectable, OnModuleDestroy } from "@nestjs/common";
 
-### Graceful shutdown
-
-```typescript
-// main.ts
-const app = await NestFactory.create(AppModule);
-app.enableShutdownHooks(); // listens for SIGTERM/SIGINT
-
-// Any service can implement OnModuleDestroy
 @Injectable()
 export class DatabaseService implements OnModuleDestroy {
   async onModuleDestroy() {
-    await this.pool.end();
+    await this.dbClient.end();
   }
 }
 ```
 
-### OpenAPI / Swagger
-
-```bash
-npm install @nestjs/swagger
-```
-
-```typescript
-// main.ts
-import { SwaggerModule, DocumentBuilder } from '@nestjs/swagger';
-
-const config = new DocumentBuilder()
-  .setTitle('Tasks API')
-  .setVersion('1.0')
-  .addApiKey({ type: 'apiKey', name: 'x-api-key', in: 'header' }, 'api-key')
-  .build();
-
-const document = SwaggerModule.createDocument(app, config);
-SwaggerModule.setup('docs', app, document);
-// API docs available at http://localhost:3000/docs
-```
-
-Add decorators to DTOs for richer docs:
-
-```typescript
-import { ApiProperty } from '@nestjs/swagger';
-
-export class CreateTaskDto {
-  @ApiProperty({ example: 'Buy groceries', minLength: 1, maxLength: 200 })
-  @IsString()
-  @MinLength(1)
-  title: string;
-}
-```
-
-### API versioning
-
-```typescript
-// main.ts
-app.enableVersioning({ type: VersioningType.URI }); // /v1/tasks, /v2/tasks
-
-// controller
-@Controller({ path: 'tasks', version: '1' })
-export class TasksV1Controller { /* ... */ }
-```
-
-### Security headers and compression
-
-```bash
-npm install helmet compression
-```
-
-```typescript
-// main.ts
-import helmet from 'helmet';
-import compression from 'compression';
-
-app.use(helmet());
-app.use(compression());
-```
-
 ---
 
-## 11) NestJS vs Express — When to Choose Which
-
-| Aspect | Express | NestJS |
-|---|---|---|
-| Structure | You decide everything | Opinionated modules/controllers/services |
-| Dependency injection | Manual or none | Built-in, decorator-based |
-| Validation | Add Zod/Joi yourself | Built-in pipes + class-validator |
-| Testing | Manual setup | `Test.createTestingModule` with DI overrides |
-| Learning curve | Low | Medium |
-| Boilerplate | Low | Medium-high |
-| Team scaling | Harder — each dev structures differently | Easier — framework enforces consistency |
-| Code generation | None | CLI generators (`nest g resource tasks`) |
-| API docs | Manual (swagger-jsdoc) | Decorators auto-generate OpenAPI |
-| Best for | Small APIs, microservices, learning | Large apps, teams, enterprise |
-
-**Decision guide**: use Express for services with fewer than 3 developers or fewer than 5 modules. Use NestJS when the team or codebase will grow, when you want built-in DI and testing utilities, or when you need auto-generated API documentation.
-
----
-
-## 12) Project Structure for Production
+## 16) Suggested Production Project Structure
 
 ```text
-src/
-  main.ts                          # bootstrap, global pipes/guards/filters
-  app.module.ts                    # root module, imports all feature modules
+apps/api/src/
+  main.ts
+  app.module.ts
   common/
-    filters/
-      all-exceptions.filter.ts     # global exception filter
     guards/
-      api-key.guard.ts             # auth guard
+    filters/
     interceptors/
-      logging.interceptor.ts       # request logging
-    pipes/                         # custom pipes if needed
-  config/
-    config.module.ts               # ConfigModule.forRoot wrapper
-    database.config.ts             # database provider factory
-  tasks/
-    tasks.module.ts                # feature module
-    tasks.controller.ts            # HTTP handlers
-    tasks.service.ts               # business logic
-    dto/
-      create-task.dto.ts           # input validation
-      update-task.dto.ts
-    entities/
-      task.entity.ts               # domain type definition
-    tasks.controller.spec.ts       # controller tests
-    tasks.service.spec.ts          # service tests
-  workflows/
-    workflows.module.ts
-    workflows.controller.ts
-    workflows.service.ts
-    dto/
-    entities/
+    middleware/
+  auth/
+  offers/
+  reservations/
+  integrations/
+
+apps/worker/src/
+  main.ts
+  app.module.ts
+  processors/
+    exports.processor.ts
+    notifications.processor.ts
+    crm-sync.processor.ts
+    outbox.processor.ts
 ```
 
-Flutter mapping:
-
-| NestJS | Flutter |
-|---|---|
-| `src/common/` | `lib/core/` — shared utilities, base classes |
-| `src/tasks/` | `lib/features/tasks/` — feature folder |
-| `tasks.module.ts` | Feature DI registration |
-| `tasks.controller.ts` | Feature's page/screen widgets |
-| `tasks.service.ts` | Feature's repository/use case |
-| `dto/` | Feature's models (freezed classes) |
-| `entities/` | Feature's domain entities |
-| `*.spec.ts` co-located with source | `test/features/tasks/` mirroring source |
+Keep modules aligned with business domains, not technical layers only.
 
 ---
 
-## 13) Quick Reference Card
+## 17) Common Pitfalls
 
-| NestJS concept | Express equivalent | Flutter equivalent |
-|---|---|---|
-| `@Controller()` | `Router()` | GoRouter route definition |
-| `@Get()`, `@Post()`, etc. | `router.get()`, `router.post()` | Route handler / page builder |
-| `@Injectable()` | (no equivalent) | `@injectable` annotation |
-| `@Module()` | (no equivalent — manual wiring) | GetIt module registration |
-| `@Inject('TOKEN')` | (no equivalent) | `@Named('token')` in GetIt |
-| `@Body()` | `req.body` | Request model deserialization |
-| `@Param('id')` | `req.params.id` | `GoRouterState.pathParameters` |
-| `@Query('page')` | `req.query.page` | `GoRouterState.queryParameters` |
-| `ValidationPipe` | Zod `.parse()` in handler | freezed + json_serializable validation |
-| `Guards` | Auth middleware | GoRouter redirect guards |
-| `Interceptors` | Wrapper middleware | Dio interceptors |
-| `Exception filters` | Error-handling middleware | `FlutterError.onError` |
-| `ConfigService` | `process.env` + dotenv | `flutter_dotenv` / `--dart-define` |
-| `@Global()` module | (no equivalent) | GetIt global singleton |
-| `Test.createTestingModule` | Manual mock setup | `setUpAll` + GetIt test overrides |
-| `nest g resource` | (no equivalent) | `mason` brick generators |
-| `@nestjs/swagger` | swagger-jsdoc + swagger-ui | build_runner code generation |
+1. **Putting business logic in controllers**: makes testing and reuse painful.
+2. **Not sharing schemas**: frontend/backend drift and contract bugs grow.
+3. **Skipping guards for sensitive routes**: permission bugs become security issues.
+4. **Overusing request-scoped providers**: performance degradation from scope cascade.
+5. **No idempotency in worker side effects**: retries trigger duplicates.
+6. **Treating NestJS as magic**: it is still Node.js and you still own operational behavior.
 
 ---
 
-## 14) Pitfalls
+## 18) Practice Tasks
 
-**Circular dependencies.** Module A imports Module B which imports Module A. NestJS will throw at startup. Fix with `forwardRef(() => ModuleA)` or restructure so shared logic lives in a third module. This is the most common DI issue.
-
-**Forgetting to register providers.** If a service is not listed in a module's `providers` array, NestJS cannot inject it. The error message is clear ("Nest can't resolve dependencies of X"), but it trips up beginners. Always check the module file first.
-
-**Not enabling ValidationPipe globally.** Without it, DTOs are just plain classes — no validation runs. Add it in `main.ts` on day one.
-
-**Decorator ordering matters.** `@UseGuards(AuthGuard)` before `@UseInterceptors(LoggingInterceptor)` means the guard runs first. If you reverse them, the interceptor wraps the guard. Be intentional about order.
-
-**Over-engineering simple APIs.** NestJS has modules, guards, interceptors, pipes, filters, and more. For a 3-endpoint service, most of that is overhead. Use the pieces you need and skip the rest.
-
-**Request-scoped providers cascade.** If one provider is `REQUEST`-scoped, every provider that depends on it also becomes request-scoped. This can silently degrade performance. Use request scope only when truly needed (e.g., per-request tenant context).
-
----
-
-## 15) Practice Tasks
-
-1. **Scaffold a Tasks CRUD.** Run `nest new task-api`, then `nest g resource tasks` to generate controller, service, module, and DTOs. Explore the generated files and understand how they connect.
-
-2. **Add validation.** Install `class-validator` and `class-transformer`. Add validation decorators to `CreateTaskDto` and `UpdateTaskDto`. Enable `ValidationPipe` globally. Test that invalid input returns 400.
-
-3. **Add an API key guard.** Create `ApiKeyGuard` that checks `x-api-key` header against an environment variable. Apply it globally. Verify that requests without the key get 401.
-
-4. **Add Swagger documentation.** Install `@nestjs/swagger`. Configure it in `main.ts`. Add `@ApiProperty()` decorators to DTOs. Visit `/docs` and verify the interactive documentation works.
-
-5. **Write a unit test.** Test `TasksService.findOne` — mock the database provider, verify it returns the task when found, and verify it throws `NotFoundException` when not found.
+1. Build one NestJS module (`offers`) with controller + service + shared Zod DTO from `packages/contracts`.
+2. Add a JWT auth guard and role guard, then protect a write endpoint.
+3. Integrate one query from `packages/db` into service logic and add unit tests.
+4. Register one BullMQ queue in API and implement matching processor in worker app.
+5. Add structured request logging with correlation ID and verify logs for one request + one job.
 
 ---
 
 **Previous:** [15-essential-libraries.md](./15-essential-libraries.md) - Essential Libraries  
-**Next:** [17-cloud-gcp.md](./17-cloud-gcp.md) - Cloud & GCP Fundamentals
+**Next:** [17-cloud-gcp.md](./17-cloud-gcp.md) - Cloud Deployment Fundamentals
